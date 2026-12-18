@@ -28,9 +28,21 @@ public:
     STDMETHODIMP DoEditSession(TfEditCookie ec) override;
 
 private:
+    uint64_t m_focusGeneration;
     std::wstring m_preedit;
     bool m_commit;
     std::wstring m_commitText;
+};
+
+class CancelCompositionEditSession : public EditSessionBase {
+public:
+    CancelCompositionEditSession(QingyuTextService* service, ITfContext* context,
+                                 ITfComposition* composition);
+    ~CancelCompositionEditSession() override;
+    STDMETHODIMP DoEditSession(TfEditCookie ec) override;
+
+private:
+    ITfComposition* m_composition;
 };
 
 class InsertTextEditSession : public EditSessionBase {

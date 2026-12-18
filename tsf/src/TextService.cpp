@@ -1,5 +1,8 @@
 #include "TextService.h"
 #include "EditSession.h"
+#include <algorithm>
+
+static std::atomic<uint32_t> g_querySeq{0};
 
 QingyuTextService::QingyuTextService() {
     DllAddRef();
@@ -68,9 +71,8 @@ STDMETHODIMP QingyuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, D
 }
 
 STDMETHODIMP QingyuTextService::Deactivate() {
-    m_candWnd.Hide();
+    CancelOnFocusLoss();
     m_candWnd.Destroy();
-    SetComposition(nullptr);
 
     if (m_threadMgr) {
         ITfKeystrokeMgr* keyMgr = nullptr;
@@ -94,25 +96,64 @@ STDMETHODIMP QingyuTextService::Deactivate() {
 }
 
 STDMETHODIMP QingyuTextService::OnSetFocus(ITfDocumentMgr*, ITfDocumentMgr*) {
-    m_ghostText.clear();
-    if (!IsComposing()) {
-        m_candWnd.Hide();
-    }
+    CancelOnFocusLoss();
     return S_OK;
 }
 
-STDMETHODIMP QingyuTextService::OnCompositionTerminated(TfEditCookie, ITfComposition*) {
+STDMETHODIMP QingyuTextService::OnSetFocus(BOOL fForeground) {
+    if (!fForeground) CancelOnFocusLoss();
+    return S_OK;
+}
+
+STDMETHODIMP QingyuTextService::OnCompositionTerminated(TfEditCookie ecWrite, ITfComposition* composition) {
+    if (composition != m_composition) return S_OK;
+    ITfRange* range = nullptr;
+    if (SUCCEEDED(composition->GetRange(&range)) && range) {
+        range->SetText(ecWrite, 0, L"", 0);
+        range->Release();
+    }
     SetComposition(nullptr);
-    m_pinyin.clear();
-    m_candidates.clear();
-    m_candWnd.Hide();
+    ++m_focusGeneration;
+    ResetInput();
     return S_OK;
 }
 
 void QingyuTextService::SetComposition(ITfComposition* comp) {
+    if (comp) comp->AddRef();
     if (m_composition) m_composition->Release();
     m_composition = comp;
-    if (m_composition) m_composition->AddRef();
+}
+
+void QingyuTextService::ResetInput() {
+    m_pinyin.clear();
+    m_preedit.clear();
+    m_candidates.clear();
+    m_ghostText.clear();
+    m_page = 0;
+    m_pendingAsyncSeq = 0;
+    m_pendingIsGhost = false;
+    m_candWnd.Hide();
+}
+
+void QingyuTextService::CancelOnFocusLoss() {
+    ++m_focusGeneration;
+    ResetInput();
+
+    if (!m_composition) return;
+    ITfRange* range = nullptr;
+    ITfContext* context = nullptr;
+    if (SUCCEEDED(m_composition->GetRange(&range)) && range) {
+        range->GetContext(&context);
+        range->Release();
+    }
+    if (context) {
+        auto* session = new CancelCompositionEditSession(this, context, m_composition);
+        SetComposition(nullptr);
+        HRESULT hrSession = S_OK;
+        context->RequestEditSession(m_clientId, session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+        session->Release();
+        context->Release();
+    }
 }
 
 void QingyuTextService::UpdateCaretRect(const RECT& rc) {
@@ -242,7 +283,7 @@ STDMETHODIMP QingyuTextService::OnKeyUp(ITfContext*, WPARAM wParam, LPARAM, BOOL
 }
 
 void QingyuTextService::QueryAndRefresh(ITfContext* pic) {
-    uint64_t seq = ++m_seq;
+    uint64_t seq = (uint64_t{GetCurrentProcessId()} << 32) | ++g_querySeq;
     QueryReply reply;
     if (m_pipe.Query(seq, m_pinyin, "", m_page, 5, reply)) {
         m_preedit = reply.preedit.empty() ? Utf8ToWide(m_pinyin) : reply.preedit;
@@ -280,10 +321,7 @@ void QingyuTextService::CommitCandidate(ITfContext* pic, size_t index) {
     }
 
     std::string rawPy = m_pinyin;
-    m_pinyin.clear();
-    m_candidates.clear();
-    m_page = 0;
-    m_candWnd.Hide();
+    ResetInput();
 
     auto* es = new UpdateCompositionEditSession(this, pic, L"", true, text);
     HRESULT hrSession = S_OK;
@@ -301,10 +339,7 @@ void QingyuTextService::CommitCandidate(ITfContext* pic, size_t index) {
 
 void QingyuTextService::CommitRaw(ITfContext* pic) {
     std::wstring text = Utf8ToWide(m_pinyin);
-    m_pinyin.clear();
-    m_candidates.clear();
-    m_page = 0;
-    m_candWnd.Hide();
+    ResetInput();
 
     auto* es = new UpdateCompositionEditSession(this, pic, L"", true, text);
     HRESULT hrSession = S_OK;
@@ -313,11 +348,7 @@ void QingyuTextService::CommitRaw(ITfContext* pic) {
 }
 
 void QingyuTextService::CancelComposition(ITfContext* pic) {
-    m_pinyin.clear();
-    m_candidates.clear();
-    m_page = 0;
-    m_pendingAsyncSeq = 0;
-    m_candWnd.Hide();
+    ResetInput();
 
     auto* es = new UpdateCompositionEditSession(this, pic, L"", true, L"");
     HRESULT hrSession = S_OK;
@@ -369,7 +400,9 @@ void QingyuTextService::PollAsyncFromDaemon() {
         }
     } else if (IsComposing()) {
         if (reply.has_ai_candidate && !reply.ai_candidate.text.empty()) {
-            // Promote AI candidate to #1
+            m_candidates.erase(std::remove_if(m_candidates.begin(), m_candidates.end(),
+                [&](const CandidateItem& item) { return item.text == reply.ai_candidate.text; }),
+                m_candidates.end());
             m_candidates.insert(m_candidates.begin(), reply.ai_candidate);
             if (m_candidates.size() > 5) m_candidates.resize(5);
         }

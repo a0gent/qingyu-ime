@@ -37,12 +37,13 @@ public:
 
     STDMETHODIMP_(ULONG) AddRef() override {
         DllAddRef();
-        return 2;
+        return m_refCount.fetch_add(1, std::memory_order_relaxed) + 1;
     }
 
     STDMETHODIMP_(ULONG) Release() override {
+        ULONG count = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
         DllRelease();
-        return 1;
+        return count;
     }
 
     STDMETHODIMP CreateInstance(IUnknown* pUnkOuter, REFIID riid, void** ppvObj) override {
@@ -59,6 +60,8 @@ public:
         else DllRelease();
         return S_OK;
     }
+private:
+    std::atomic<ULONG> m_refCount{0};
 };
 
 static QingyuClassFactory g_classFactory;

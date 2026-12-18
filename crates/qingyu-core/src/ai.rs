@@ -13,7 +13,7 @@ impl Default for AiConfig {
     fn default() -> Self {
         Self {
             endpoint: "http://127.0.0.1:18765".to_string(),
-            timeout_ms: 1500,
+            timeout_ms: 8_000,
             enable_rerank: true,
             enable_ghost: true,
         }
@@ -27,18 +27,33 @@ pub struct AiRerankResult {
 }
 
 #[derive(Serialize)]
-struct CompletionReq<'a> {
-    prompt: &'a str,
-    n_predict: usize,
+struct ChatMessage<'a> {
+    role: &'a str,
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChatRequest<'a> {
+    messages: [ChatMessage<'a>; 1],
+    max_tokens: usize,
     temperature: f32,
-    top_p: f32,
-    repeat_penalty: f32,
-    stop: Vec<&'a str>,
-    cache_prompt: bool,
+    chat_template_kwargs: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grammar: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
-struct CompletionResp {
+struct ChatResponse {
+    choices: Vec<ChatChoice>,
+}
+
+#[derive(Deserialize)]
+struct ChatChoice {
+    message: ChatContent,
+}
+
+#[derive(Deserialize)]
+struct ChatContent {
     content: String,
 }
 
@@ -52,7 +67,7 @@ impl LlmClient {
         let timeout = Duration::from_millis(config.timeout_ms.max(200));
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_millis(300))
-            .timeout_read(timeout)
+            .timeout(timeout)
             .timeout_write(Duration::from_millis(300))
             .build();
         Self { config, agent }
@@ -67,6 +82,36 @@ impl LlmClient {
             .unwrap_or(false)
     }
 
+    fn chat(&self, prompt: &str, max_tokens: usize, grammar: Option<&str>) -> Option<String> {
+        let request = ChatRequest {
+            messages: [ChatMessage {
+                role: "user",
+                content: prompt,
+            }],
+            max_tokens,
+            temperature: 0.0,
+            chat_template_kwargs: serde_json::json!({"enable_thinking": false}),
+            grammar,
+        };
+        let url = format!("{}/v1/chat/completions", self.config.endpoint);
+        let result = self
+            .agent
+            .post(&url)
+            .send_json(&request)
+            .and_then(|response| response.into_json::<ChatResponse>().map_err(Into::into));
+        match result {
+            Ok(response) => response
+                .choices
+                .into_iter()
+                .next()
+                .map(|choice| choice.message.content),
+            Err(err) => {
+                eprintln!("[llm] chat request failed: {}", err);
+                None
+            }
+        }
+    }
+
     /// Rerank / correct a multi-syllable full-pinyin input using preceding context and fast-track candidates.
     pub fn rerank_pinyin(
         &self,
@@ -78,48 +123,30 @@ impl LlmClient {
             return None;
         }
         let started = Instant::now();
-        let py_str = syllables.join(" ");
-        let cand_list = fast_candidates
+        let candidates: Vec<_> = fast_candidates
             .iter()
+            .filter(|text| text.chars().count() == syllables.len() && text.chars().all(is_cjk))
             .take(5)
-            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let options = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, text)| format!("{}. {}", i + 1, text))
             .collect::<Vec<_>>()
-            .join(" / ");
-        let ctx_tail = tail_chars(context, 40);
-
+            .join("\n");
         let prompt = format!(
-            "将拼音转为最自然的中文短句，只输出结果，不要解释。\n\
-             上文：{ctx}\n\
-             拼音：{py}\n\
-             参考候选：{cands}\n\
-             最佳结果：",
-            ctx = if ctx_tail.is_empty() { "无" } else { ctx_tail },
-            py = py_str,
-            cands = cand_list
+            "根据上文和拼音，选择最自然的中文候选，只回答候选编号。\n上文：{}\n拼音：{}\n{}",
+            tail_chars(context, 40),
+            syllables.join(" "),
+            options
         );
-
-        let req = CompletionReq {
-            prompt: &prompt,
-            n_predict: (syllables.len() * 3).min(32),
-            temperature: 0.0,
-            top_p: 0.9,
-            repeat_penalty: 1.05,
-            stop: vec!["\n", "。", " ", "（", "(", "<|"],
-            cache_prompt: true,
-        };
-
-        let url = format!("{}/completion", self.config.endpoint);
-        let resp: CompletionResp = self.agent.post(&url).send_json(&req).ok()?.into_json().ok()?;
-        let cleaned = sanitize_cjk_output(&resp.content);
-
-        // Guard: must be non-empty, pure CJK, and match expected syllable length
-        let char_len = cleaned.chars().count();
-        if char_len == 0 || char_len != syllables.len() {
-            return None;
-        }
-        if !cleaned.chars().all(is_cjk) {
-            return None;
-        }
+        let grammar = format!("root ::= [{}]", &"12345"[..candidates.len()]);
+        let output = self.chat(&prompt, 4, Some(&grammar))?;
+        let index = output.trim().parse::<usize>().ok()?.checked_sub(1)?;
+        let cleaned = candidates.get(index)?.to_string();
 
         Some(AiRerankResult {
             text: cleaned,
@@ -138,21 +165,14 @@ impl LlmClient {
         }
         let started = Instant::now();
 
-        let req = CompletionReq {
-            prompt: ctx_tail,
-            n_predict: 14,
-            temperature: 0.15,
-            top_p: 0.85,
-            repeat_penalty: 1.12,
-            stop: vec!["\n", "。", "！", "？", "；", "<|", "```"],
-            cache_prompt: true,
-        };
-
-        let url = format!("{}/completion", self.config.endpoint);
-        let resp: CompletionResp = self.agent.post(&url).send_json(&req).ok()?.into_json().ok()?;
-        let cleaned = sanitize_ghost_output(&resp.content);
+        let prompt = format!(
+            "接着写完下面的中文，只给出后续几个汉字，不要重复原文，不要解释。\n{}",
+            ctx_tail
+        );
+        let output = self.chat(&prompt, 24, None)?;
+        let cleaned = ghost_continuation(&output, ctx_tail);
         let len = cleaned.chars().count();
-        if len < 2 || len > 16 {
+        if len < 2 || !cleaned.chars().any(is_cjk) {
             return None;
         }
 
@@ -190,9 +210,17 @@ pub fn sanitize_cjk_output(raw: &str) -> String {
 }
 
 pub fn sanitize_ghost_output(raw: &str) -> String {
+    ghost_continuation(raw, "")
+}
+
+fn ghost_continuation(raw: &str, context: &str) -> String {
     let trimmed = strip_think_tags(raw);
-    let line = trimmed.lines().next().unwrap_or("").trim_start();
-    line.chars()
+    let line = trimmed.trim().lines().next().unwrap_or("");
+    let line = line.trim_matches(|c| matches!(c, '"' | '“' | '”' | '「' | '」'));
+    line.strip_prefix(context)
+        .unwrap_or(line)
+        .trim_start()
+        .chars()
         .take(16)
         .collect::<String>()
         .trim_end()
@@ -215,8 +243,21 @@ mod tests {
 
     #[test]
     fn test_sanitize_outputs() {
-        assert_eq!(sanitize_cjk_output(" “今天天气真好”\n解释..."), "今天天气真好");
-        assert_eq!(sanitize_cjk_output("<think>hmm</think>你好世界"), "你好世界");
-        assert_eq!(sanitize_ghost_output("我觉得可以试试\n第二行"), "我觉得可以试试");
+        assert_eq!(
+            sanitize_cjk_output(" “今天天气真好”\n解释..."),
+            "今天天气真好"
+        );
+        assert_eq!(
+            sanitize_cjk_output("<think>hmm</think>你好世界"),
+            "你好世界"
+        );
+        assert_eq!(
+            ghost_continuation("今天天气真好，阳光明媚", "今天天气真好"),
+            "，阳光明媚"
+        );
+        assert_eq!(
+            sanitize_ghost_output("我觉得可以试试\n第二行"),
+            "我觉得可以试试"
+        );
     }
 }

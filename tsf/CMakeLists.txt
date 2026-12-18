@@ -16,6 +16,10 @@ add_library(qingyu_tsf SHARED
 
 target_include_directories(qingyu_tsf PRIVATE include)
 
+if(MSVC)
+    target_compile_options(qingyu_tsf PRIVATE /utf-8)
+endif()
+
 target_compile_definitions(qingyu_tsf PRIVATE
     UNICODE
     _UNICODE

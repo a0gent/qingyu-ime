@@ -21,6 +21,7 @@ pub struct Dictionary {
     /// User-learned boost table: (pinyin_space_sep, word) -> extra boost count
     user_boost: HashMap<(String, String), u64>,
     max_word_len: usize,
+    log_total_freq: f64,
 }
 
 const FALLBACK_DICT: &str = "\
@@ -70,6 +71,7 @@ impl Dictionary {
         let mut abbrev: HashMap<String, Vec<DictEntry>> = HashMap::new();
         let mut prefix_char: HashMap<String, Vec<DictEntry>> = HashMap::new();
         let mut max_word_len = 1usize;
+        let mut total_freq = 0.0;
 
         for line in lines {
             let mut parts = line.split('\t');
@@ -83,6 +85,7 @@ impl Dictionary {
             if py.is_empty() || word.is_empty() {
                 continue;
             }
+            total_freq += freq as f64 + 1.0;
             let syl_count = py.split(' ').count();
             if syl_count > max_word_len {
                 max_word_len = syl_count;
@@ -136,6 +139,7 @@ impl Dictionary {
             prefix_char,
             user_boost: HashMap::new(),
             max_word_len: max_word_len.min(8),
+            log_total_freq: total_freq.max(1.0).ln(),
         }
     }
 
@@ -263,14 +267,11 @@ impl Dictionary {
                 }
                 found_any = true;
 
-                // Phrase bonus strongly prefers multi-character dictionary words over isolated single chars
-                let span_bonus = if span > 1 { (span as f64) * 3.8 } else { 0.0 };
-
                 let prev_states = dp[i].clone();
                 for (prev_text, prev_score) in &prev_states {
                     for (word, freq) in &matches {
-                        let log_f = ((*freq as f64) + 1.0).ln();
-                        let score = prev_score + log_f + span_bonus;
+                        // Compare word probabilities, since summing raw log counts rewards extra splits.
+                        let score = prev_score + (*freq as f64 + 1.0).ln() - self.log_total_freq;
                         let mut text = String::with_capacity(prev_text.len() + word.len());
                         text.push_str(prev_text);
                         text.push_str(word);
@@ -320,6 +321,27 @@ mod tests {
         let cands = dict.decode_sentence(&syls, 3);
         assert!(!cands.is_empty());
         assert_eq!(cands[0].0, "今天天气真好");
+    }
+
+    #[test]
+    fn sentence_decoding_prefers_common_words_to_high_frequency_single_chars() {
+        let entries = [
+            "jin\t进\t2706350",
+            "jin\t今\t1337566",
+            "tian\t天\t6797499",
+            "qi\t起\t5819918",
+            "qi\t气\t3227369",
+            "zhen\t真\t3314815",
+            "hao\t好\t7259684",
+            "jin tian\t今天\t501272",
+            "tian qi\t天气\t492855",
+            "zhen hao\t真好\t98920",
+            "de\t的\t76938354",
+            "shi\t是\t31422712",
+        ];
+        let dict = Dictionary::from_lines(entries.into_iter().map(String::from));
+        let syllables = segment_pinyin("jintiantianqizhenhao");
+        assert_eq!(dict.decode_sentence(&syllables, 1)[0].0, "今天天气真好");
     }
 
     #[test]

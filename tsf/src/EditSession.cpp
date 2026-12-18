@@ -52,11 +52,13 @@ UpdateCompositionEditSession::UpdateCompositionEditSession(
     QingyuTextService* service, ITfContext* context,
     std::wstring preedit, bool commit, std::wstring commitText)
     : EditSessionBase(service, context)
+    , m_focusGeneration(service->FocusGeneration())
     , m_preedit(std::move(preedit))
     , m_commit(commit)
     , m_commitText(std::move(commitText)) {}
 
 STDMETHODIMP UpdateCompositionEditSession::DoEditSession(TfEditCookie ec) {
+    if (m_focusGeneration != m_service->FocusGeneration()) return S_OK;
     ITfComposition* comp = m_service->GetComposition();
 
     if (!comp) {
@@ -69,6 +71,7 @@ STDMETHODIMP UpdateCompositionEditSession::DoEditSession(TfEditCookie ec) {
             if (SUCCEEDED(insertAtSel->InsertTextAtSelection(ec, TF_IAS_QUERYONLY, nullptr, 0, &range)) && range) {
                 if (SUCCEEDED(ctxComp->StartComposition(ec, range, m_service, &comp)) && comp) {
                     m_service->SetComposition(comp);
+                    comp->Release();
                 }
                 range->Release();
             }
@@ -101,10 +104,31 @@ STDMETHODIMP UpdateCompositionEditSession::DoEditSession(TfEditCookie ec) {
     }
 
     if (m_commit) {
-        comp->EndComposition(ec);
+        comp->AddRef();
         m_service->SetComposition(nullptr);
+        comp->EndComposition(ec);
+        comp->Release();
     }
     return S_OK;
+}
+
+CancelCompositionEditSession::CancelCompositionEditSession(
+    QingyuTextService* service, ITfContext* context, ITfComposition* composition)
+    : EditSessionBase(service, context), m_composition(composition) {
+    m_composition->AddRef();
+}
+
+CancelCompositionEditSession::~CancelCompositionEditSession() {
+    m_composition->Release();
+}
+
+STDMETHODIMP CancelCompositionEditSession::DoEditSession(TfEditCookie ec) {
+    ITfRange* range = nullptr;
+    if (SUCCEEDED(m_composition->GetRange(&range)) && range) {
+        range->SetText(ec, 0, L"", 0);
+        range->Release();
+    }
+    return m_composition->EndComposition(ec);
 }
 
 InsertTextEditSession::InsertTextEditSession(QingyuTextService* service, ITfContext* context, std::wstring text)

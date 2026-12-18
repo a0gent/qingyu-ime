@@ -34,7 +34,7 @@ public:
     STDMETHODIMP OnPopContext(ITfContext* pic) override { return S_OK; }
 
     // ITfKeyEventSink
-    STDMETHODIMP OnSetFocus(BOOL fForeground) override { return S_OK; }
+    STDMETHODIMP OnSetFocus(BOOL fForeground) override;
     STDMETHODIMP OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) override;
     STDMETHODIMP OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) override;
     STDMETHODIMP OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) override;
@@ -51,6 +51,7 @@ public:
     ITfComposition* GetComposition() const { return m_composition; }
     void SetComposition(ITfComposition* comp);
     void UpdateCaretRect(const RECT& rc);
+    uint64_t FocusGeneration() const { return m_focusGeneration; }
 
 private:
     bool IsComposing() const { return !m_pinyin.empty(); }
@@ -58,6 +59,8 @@ private:
     void CommitCandidate(ITfContext* pic, size_t index);
     void CommitRaw(ITfContext* pic);
     void CancelComposition(ITfContext* pic);
+    void CancelOnFocusLoss();
+    void ResetInput();
     void AcceptGhostText(ITfContext* pic);
     void PollAsyncFromDaemon();
 
@@ -75,7 +78,7 @@ private:
 
     std::string m_pinyin;
     size_t m_page = 0;
-    uint64_t m_seq = 1;
+    uint64_t m_focusGeneration = 0;
     uint64_t m_pendingAsyncSeq = 0;
     bool m_pendingIsGhost = false;
 

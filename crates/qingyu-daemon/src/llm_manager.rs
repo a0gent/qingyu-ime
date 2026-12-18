@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,7 @@ pub struct LlmManager {
     base_dir: PathBuf,
     port: u16,
     tier: ModelTier,
+    enabled: Arc<AtomicBool>,
     device: DeviceMode,
     idle_unload_secs: u64,
     last_used: Instant,
@@ -91,6 +93,7 @@ impl LlmManager {
             base_dir,
             port,
             tier: ModelTier::Smart,
+            enabled: Arc::new(AtomicBool::new(true)),
             device: DeviceMode::AutoVulkan,
             idle_unload_secs: 300, // 5 minutes default idle auto-unload
             last_used: Instant::now(),
@@ -105,6 +108,10 @@ impl LlmManager {
 
     pub fn tier(&self) -> ModelTier {
         self.tier
+    }
+
+    pub fn enabled_flag(&self) -> Arc<AtomicBool> {
+        self.enabled.clone()
     }
 
     pub fn device(&self) -> DeviceMode {
@@ -139,6 +146,7 @@ impl LlmManager {
     pub fn set_tier(&mut self, tier: ModelTier) {
         if self.tier != tier {
             self.tier = tier;
+            self.enabled.store(tier != ModelTier::Off, Ordering::Relaxed);
             self.stop();
         }
     }

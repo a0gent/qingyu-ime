@@ -5,8 +5,6 @@ use crate::llm_manager::{DeviceMode, ModelTier, SharedLlm};
 
 #[cfg(windows)]
 pub fn run_tray_loop(llm: SharedLlm, running: Arc<AtomicBool>) {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -36,7 +34,7 @@ pub fn run_tray_loop(llm: SharedLlm, running: Arc<AtomicBool>) {
     static mut GLOBAL_RUNNING: Option<Arc<AtomicBool>> = None;
 
     fn wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     unsafe extern "system" fn wnd_proc(

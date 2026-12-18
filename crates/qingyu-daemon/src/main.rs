@@ -28,6 +28,7 @@ struct AsyncSlot {
 struct SharedState {
     engine: Mutex<ImeEngine>,
     llm: SharedLlm,
+    ai_enabled: Arc<AtomicBool>,
     async_slots: Mutex<HashMap<u64, AsyncSlot>>,
     last_latency_ms: AtomicU64,
     next_commit_seq: AtomicU64,
@@ -65,7 +66,41 @@ fn load_dictionary(base_dir: &PathBuf) -> Dictionary {
     Dictionary::load_fallback()
 }
 
-fn handle_request(state: &Arc<SharedState>, req: DaemonRequest) -> DaemonResponse {
+impl SharedState {
+    fn start_async(&self, seq: u64) {
+        let mut slots = self.async_slots.lock().unwrap();
+        if slots.len() >= 64 {
+            slots.retain(|_, slot| !slot.ready);
+            if slots.len() >= 64 {
+                slots.clear();
+            }
+        }
+        slots.insert(seq, AsyncSlot::default());
+    }
+
+    fn finish_async(&self, seq: u64, slot: AsyncSlot) {
+        if let Some(pending) = self.async_slots.lock().unwrap().get_mut(&seq) {
+            *pending = slot;
+        }
+    }
+
+    fn ready_llm(&self, still_current: impl Fn() -> bool) -> Option<LlmClient> {
+        let mut manager = self.llm.lock().unwrap();
+        if !still_current() || !manager.ensure_started() {
+            return None;
+        }
+        Some(LlmClient::new(AiConfig {
+            endpoint: manager.endpoint(),
+            ..Default::default()
+        }))
+    }
+}
+
+fn handle_request(
+    state: &Arc<SharedState>,
+    latest_input: &Arc<AtomicU64>,
+    req: DaemonRequest,
+) -> DaemonResponse {
     match req {
         DaemonRequest::Query {
             seq,
@@ -93,41 +128,33 @@ fn handle_request(state: &Arc<SharedState>, req: DaemonRequest) -> DaemonRespons
                 })
                 .collect();
 
-            // Kick off async AI rerank in background when >= 3 syllables and AI is enabled
-            let should_ai = fast.syllables.len() >= 3
-                && state.llm.lock().unwrap().tier() != ModelTier::Off;
+            let generation = latest_input.fetch_add(1, Ordering::Relaxed) + 1;
+            let should_ai = page == 0
+                && fast.syllables.len() >= 3
+                && !cands.is_empty()
+                && state.ai_enabled.load(Ordering::Relaxed);
 
             if should_ai {
                 let st = state.clone();
-                let syls = fast.syllables.clone();
+                let latest_input = latest_input.clone();
+                let syls = fast.syllables;
                 let fast_texts: Vec<String> = cands.iter().map(|c| c.text.clone()).collect();
-                {
-                    let mut slots = state.async_slots.lock().unwrap();
-                    if slots.len() > 64 {
-                        slots.clear();
-                    }
-                    slots.insert(seq, AsyncSlot::default());
-                }
+                st.start_async(seq);
                 std::thread::spawn(move || {
-                    // Brief debounce so rapid keystrokes don't thrash the LLM
+                    // Coalesce rapid keystrokes, including those during model startup.
                     std::thread::sleep(Duration::from_millis(120));
-                    let (ok, endpoint) = {
-                        let mut g = st.llm.lock().unwrap();
-                        (g.ensure_started(), g.endpoint())
-                    };
+                    let current = || latest_input.load(Ordering::Relaxed) == generation;
                     let mut slot = AsyncSlot {
                         ready: true,
                         ..Default::default()
                     };
-                    if ok {
-                        let client = LlmClient::new(AiConfig {
-                            endpoint,
-                            ..Default::default()
-                        });
-                        if let Some(rr) = client.rerank_pinyin(&ctx_snapshot, &syls, &fast_texts) {
-                            st.last_latency_ms.store(rr.latency_ms, Ordering::Relaxed);
-                            slot.latency_ms = rr.latency_ms;
-                            if fast_texts.first().map(|s| s.as_str()) != Some(rr.text.as_str()) {
+                    if current() {
+                        if let Some(client) = st.ready_llm(current).filter(|_| current()) {
+                            if let Some(rr) =
+                                client.rerank_pinyin(&ctx_snapshot, &syls, &fast_texts)
+                            {
+                                st.last_latency_ms.store(rr.latency_ms, Ordering::Relaxed);
+                                slot.latency_ms = rr.latency_ms;
                                 slot.ai_candidate = Some(IpcCandidate {
                                     text: rr.text,
                                     comment: "AI".to_string(),
@@ -136,7 +163,7 @@ fn handle_request(state: &Arc<SharedState>, req: DaemonRequest) -> DaemonRespons
                             }
                         }
                     }
-                    st.async_slots.lock().unwrap().insert(seq, slot);
+                    st.finish_async(seq, slot);
                 });
             }
 
@@ -183,38 +210,27 @@ fn handle_request(state: &Arc<SharedState>, req: DaemonRequest) -> DaemonRespons
                 eng.context().to_string()
             };
 
+            latest_input.fetch_add(1, Ordering::Relaxed);
             let commit_seq = state.next_commit_seq.fetch_add(1, Ordering::Relaxed);
-            let should_ghost = ctx_snapshot.chars().count() >= 2
-                && state.llm.lock().unwrap().tier() != ModelTier::Off;
+            let should_ghost =
+                ctx_snapshot.chars().count() >= 2 && state.ai_enabled.load(Ordering::Relaxed);
 
             if should_ghost {
                 let st = state.clone();
-                state
-                    .async_slots
-                    .lock()
-                    .unwrap()
-                    .insert(commit_seq, AsyncSlot::default());
+                st.start_async(commit_seq);
                 std::thread::spawn(move || {
-                    let (ok, endpoint) = {
-                        let mut g = st.llm.lock().unwrap();
-                        (g.ensure_started(), g.endpoint())
-                    };
                     let mut slot = AsyncSlot {
                         ready: true,
                         ..Default::default()
                     };
-                    if ok {
-                        let client = LlmClient::new(AiConfig {
-                            endpoint,
-                            ..Default::default()
-                        });
+                    if let Some(client) = st.ready_llm(|| true) {
                         if let Some(g) = client.predict_ghost(&ctx_snapshot) {
                             st.last_latency_ms.store(g.latency_ms, Ordering::Relaxed);
                             slot.ghost_text = g.text;
                             slot.latency_ms = g.latency_ms;
                         }
                     }
-                    st.async_slots.lock().unwrap().insert(commit_seq, slot);
+                    st.finish_async(commit_seq, slot);
                 });
             }
 
@@ -225,6 +241,7 @@ fn handle_request(state: &Arc<SharedState>, req: DaemonRequest) -> DaemonRespons
             }
         }
         DaemonRequest::ClearContext => {
+            latest_input.fetch_add(1, Ordering::Relaxed);
             state.engine.lock().unwrap().clear_context();
             DaemonResponse::Ok
         }
@@ -264,11 +281,19 @@ fn run_named_pipe_server(state: Arc<SharedState>, running: Arc<AtomicBool>) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile, PIPE_ACCESS_DUPLEX};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
 
     let pipe_name: Vec<u16> = OsStr::new(r"\\.\pipe\QingyuIME")
@@ -276,31 +301,58 @@ fn run_named_pipe_server(state: Arc<SharedState>, running: Arc<AtomicBool>) {
         .chain(std::iter::once(0))
         .collect();
 
+    // Allow interactive desktop clients to read/write even when the daemon is elevated.
+    let sddl: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut descriptor = null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+    {
+        eprintln!(
+            "[pipe] security descriptor: {}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE;
+
     while running.load(Ordering::SeqCst) {
         unsafe {
             let handle = CreateNamedPipeW(
                 pipe_name.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                open_mode,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 16384,
                 16384,
                 0,
-                null_mut(),
+                &attrs,
             );
             if handle == INVALID_HANDLE_VALUE {
-                std::thread::sleep(Duration::from_millis(200));
-                continue;
+                eprintln!(
+                    "[pipe] CreateNamedPipeW: {}",
+                    std::io::Error::last_os_error()
+                );
+                break;
             }
+            open_mode = PIPE_ACCESS_DUPLEX;
 
-            let connected = ConnectNamedPipe(handle, null_mut());
-            if connected == 0 {
-                // ERROR_PIPE_CONNECTED (535) is also valid
-                let err = windows_sys::Win32::Foundation::GetLastError();
-                if err != 535 {
-                    CloseHandle(handle);
-                    continue;
-                }
+            if ConnectNamedPipe(handle, null_mut()) == 0 && GetLastError() != ERROR_PIPE_CONNECTED {
+                CloseHandle(handle);
+                continue;
             }
 
             let st = state.clone();
@@ -308,7 +360,8 @@ fn run_named_pipe_server(state: Arc<SharedState>, running: Arc<AtomicBool>) {
             std::thread::spawn(move || {
                 let handle = raw_handle as windows_sys::Win32::Foundation::HANDLE;
                 let mut buf = [0u8; 8192];
-                let mut acc = String::new();
+                let latest_input = Arc::new(AtomicU64::new(0));
+                let mut acc = Vec::new();
                 loop {
                     let mut read_bytes: u32 = 0;
                     let ok = ReadFile(
@@ -321,19 +374,15 @@ fn run_named_pipe_server(state: Arc<SharedState>, running: Arc<AtomicBool>) {
                     if ok == 0 || read_bytes == 0 {
                         break;
                     }
-                    acc.push_str(&String::from_utf8_lossy(&buf[..read_bytes as usize]));
-                    while let Some(pos) = acc.find('\n') {
-                        let line = acc[..pos].trim().to_string();
-                        acc = acc[pos + 1..].to_string();
-                        if line.is_empty() {
-                            continue;
-                        }
-                        let resp = match serde_json::from_str::<DaemonRequest>(&line) {
-                            Ok(req) => handle_request(&st, req),
+                    acc.extend_from_slice(&buf[..read_bytes as usize]);
+                    while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
+                        let resp = match serde_json::from_slice::<DaemonRequest>(&acc[..pos]) {
+                            Ok(req) => handle_request(&st, &latest_input, req),
                             Err(e) => DaemonResponse::Error {
                                 message: format!("bad json: {}", e),
                             },
                         };
+                        acc.drain(..=pos);
                         let mut out = serde_json::to_string(&resp).unwrap_or_default();
                         out.push('\n');
                         let mut written: u32 = 0;
@@ -351,6 +400,7 @@ fn run_named_pipe_server(state: Arc<SharedState>, running: Arc<AtomicBool>) {
             });
         }
     }
+    unsafe { LocalFree(descriptor) };
 }
 
 #[cfg(not(windows))]
@@ -365,7 +415,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let base_dir = resolve_base_dir();
     let dict = load_dictionary(&base_dir);
-    let llm: SharedLlm = Arc::new(Mutex::new(LlmManager::new(base_dir.clone(), DEFAULT_LLM_PORT)));
+    let manager = LlmManager::new(base_dir, DEFAULT_LLM_PORT);
+    let ai_enabled = manager.enabled_flag();
+    let llm: SharedLlm = Arc::new(Mutex::new(manager));
 
     if args.iter().any(|a| a == "--playground") {
         let mut engine = ImeEngine::new(dict, EngineConfig::default());
@@ -376,9 +428,10 @@ fn main() {
     let state = Arc::new(SharedState {
         engine: Mutex::new(ImeEngine::new(dict, EngineConfig::default())),
         llm: llm.clone(),
+        ai_enabled,
         async_slots: Mutex::new(HashMap::new()),
         last_latency_ms: AtomicU64::new(0),
-        next_commit_seq: AtomicU64::new(100_000),
+        next_commit_seq: AtomicU64::new(1 << 32),
     });
 
     let running = Arc::new(AtomicBool::new(true));
