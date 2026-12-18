@@ -304,7 +304,9 @@ fn run_named_pipe_server(state: Arc<SharedState>, running: Arc<AtomicBool>) {
             }
 
             let st = state.clone();
+            let raw_handle = handle as usize;
             std::thread::spawn(move || {
+                let handle = raw_handle as windows_sys::Win32::Foundation::HANDLE;
                 let mut buf = [0u8; 8192];
                 let mut acc = String::new();
                 loop {
