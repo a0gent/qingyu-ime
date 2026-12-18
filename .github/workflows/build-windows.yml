@@ -1,0 +1,91 @@
+name: Build Windows x64 Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust unit tests
+        run: cargo test --workspace
+
+      - name: Build Rust daemon (qingyu-daemon.exe)
+        run: cargo build --release -p qingyu-daemon
+
+      - name: Build C++20 TSF DLL (qingyu_tsf.dll)
+        shell: pwsh
+        run: |
+          cmake -S tsf -B tsf/build -A x64
+          cmake --build tsf/build --config Release
+
+      - name: Build Chinese Full Pinyin Dictionary
+        shell: pwsh
+        run: python scripts/build_dict.py data/qingyu_dict.tsv
+
+      - name: Download llama.cpp Windows Vulkan x64 runtime
+        shell: pwsh
+        run: |
+          $url = "https://github.com/ggml-org/llama.cpp/releases/download/b13435/llama-b13435-bin-win-vulkan-x64.zip"
+          Invoke-WebRequest -Uri $url -OutFile llama-win-vulkan.zip
+          New-Item -ItemType Directory -Force -Path dist/stage/llama | Out-Null
+          Expand-Archive -Path llama-win-vulkan.zip -DestinationPath dist/llama_tmp -Force
+          # Copy llama-server.exe and required runtime DLLs
+          Get-ChildItem -Path dist/llama_tmp -Recurse -Include "llama-server.exe","*.dll" | Copy-Item -Destination dist/stage/llama -Force
+
+      - name: Assemble Lite Portable Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/stage/data, dist/stage/models | Out-Null
+          Copy-Item target/release/qingyu-daemon.exe dist/stage/
+          Copy-Item tsf/build/Release/qingyu_tsf.dll dist/stage/
+          Copy-Item data/qingyu_dict.tsv dist/stage/data/
+          Copy-Item scripts/install.bat dist/stage/
+          Copy-Item scripts/uninstall.bat dist/stage/
+          Copy-Item scripts/run-playground.bat dist/stage/
+          Copy-Item README.md dist/stage/
+          Compress-Archive -Path dist/stage/* -DestinationPath dist/QingyuIME-win-x64-lite.zip -Force
+
+      - name: Download Both Built-in GGUF Models (Light + Smart)
+        shell: pwsh
+        run: |
+          curl.exe -fL "https://huggingface.co/LiquidAI/LFM2-350M-GGUF/resolve/main/LFM2-350M-Q4_0.gguf" -o dist/stage/models/LFM2-350M-Q4_0.gguf
+          curl.exe -fL "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf" -o dist/stage/models/Qwen3-0.6B-Q4_K_M.gguf
+
+      - name: Assemble Full All-in-One Portable Package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/stage/* -DestinationPath dist/QingyuIME-win-x64-full.zip -Force
+          Get-ChildItem dist/*.zip | Format-Table Name, @{Name="MB";Expression={[math]::Round($_.Length/1MB,1)}}
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: QingyuIME-win-x64
+          path: dist/*.zip
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/QingyuIME-win-x64-full.zip
+            dist/QingyuIME-win-x64-lite.zip
+          body: |
+            ### 轻语输入法 QingyuIME Windows x64 首版测试包
+            - **`QingyuIME-win-x64-full.zip`（推荐）**：开箱即用全家桶，内置原生 TSF DLL + 后台引擎 + 7.3 万词库 + `llama.cpp` (CPU/Vulkan) + **双档模型**（`LFM2-350M-Q4_0` 轻快档 + `Qwen3-0.6B-Q4_K_M` 主力聪明档）。
+            - **`QingyuIME-win-x64-lite.zip`**：不含模型文件，可自行往 `models/` 目录放 `.gguf`。
+
+            解压后双击 `install.bat` 安装注册（或先双击 `run-playground.bat` 体验双模型对比）。

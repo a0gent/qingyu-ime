@@ -1,0 +1,43 @@
+#pragma once
+
+#include "Globals.h"
+#include <functional>
+
+class QingyuTextService;
+
+class EditSessionBase : public ITfEditSession {
+public:
+    EditSessionBase(QingyuTextService* service, ITfContext* context);
+    virtual ~EditSessionBase();
+
+    // IUnknown
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
+    STDMETHODIMP_(ULONG) AddRef() override;
+    STDMETHODIMP_(ULONG) Release() override;
+
+protected:
+    QingyuTextService* m_service;
+    ITfContext* m_context;
+    std::atomic<long> m_refCount{1};
+};
+
+class UpdateCompositionEditSession : public EditSessionBase {
+public:
+    UpdateCompositionEditSession(QingyuTextService* service, ITfContext* context,
+                                 std::wstring preedit, bool commit, std::wstring commitText);
+    STDMETHODIMP DoEditSession(TfEditCookie ec) override;
+
+private:
+    std::wstring m_preedit;
+    bool m_commit;
+    std::wstring m_commitText;
+};
+
+class InsertTextEditSession : public EditSessionBase {
+public:
+    InsertTextEditSession(QingyuTextService* service, ITfContext* context, std::wstring text);
+    STDMETHODIMP DoEditSession(TfEditCookie ec) override;
+
+private:
+    std::wstring m_text;
+};

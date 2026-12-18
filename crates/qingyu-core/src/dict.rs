@@ -1,0 +1,340 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct DictEntry {
+    pub word: String,
+    pub freq: u64,
+}
+
+/// Fast in-memory Chinese Full Pinyin dictionary with exact, abbreviation, prefix,
+/// Viterbi sentence decoding, and online user-frequency learning.
+pub struct Dictionary {
+    /// Exact space-separated pinyin -> sorted entries (desc freq)
+    exact: HashMap<String, Vec<DictEntry>>,
+    /// Initial-letter key (e.g. "n h") -> top frequent multi-char entries
+    abbrev: HashMap<String, Vec<DictEntry>>,
+    /// Single-syllable prefix (e.g. "zh", "j") -> top frequent single chars
+    prefix_char: HashMap<String, Vec<DictEntry>>,
+    /// User-learned boost table: (pinyin_space_sep, word) -> extra boost count
+    user_boost: HashMap<(String, String), u64>,
+    max_word_len: usize,
+}
+
+const FALLBACK_DICT: &str = "\
+ni\t你\t500000
+hao\t好\t450000
+ni hao\t你好\t300000
+wo\t我\t600000
+men\t们\t300000
+wo men\t我们\t250000
+jin\t今\t100000
+tian\t天\t250000
+jin tian\t今天\t200000
+qi\t气\t120000
+tian qi\t天气\t180000
+zhen\t真\t150000
+zhen hao\t真好\t90000
+zhong\t中\t300000
+guo\t国\t280000
+zhong guo\t中国\t260000
+shu\t输\t80000
+ru\t入\t110000
+fa\t法\t140000
+shu ru fa\t输入法\t120000
+ce\t测\t90000
+shi\t试\t110000
+ce shi\t测试\t150000
+xi\t西\t120000
+an\t安\t130000
+xi an\t西安\t140000
+xian\t先\t150000
+xian\t现\t145000
+";
+
+impl Dictionary {
+    pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self, std::io::Error> {
+        let file = File::open(path)?;
+        let reader = BufReader::new(file);
+        Ok(Self::from_lines(reader.lines().map_while(Result::ok)))
+    }
+
+    pub fn load_fallback() -> Self {
+        Self::from_lines(FALLBACK_DICT.lines().map(String::from))
+    }
+
+    pub fn from_lines<I: IntoIterator<Item = String>>(lines: I) -> Self {
+        let mut exact: HashMap<String, Vec<DictEntry>> = HashMap::new();
+        let mut abbrev: HashMap<String, Vec<DictEntry>> = HashMap::new();
+        let mut prefix_char: HashMap<String, Vec<DictEntry>> = HashMap::new();
+        let mut max_word_len = 1usize;
+
+        for line in lines {
+            let mut parts = line.split('\t');
+            let Some(py) = parts.next() else { continue };
+            let Some(word) = parts.next() else { continue };
+            let freq: u64 = parts
+                .next()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(10);
+
+            if py.is_empty() || word.is_empty() {
+                continue;
+            }
+            let syl_count = py.split(' ').count();
+            if syl_count > max_word_len {
+                max_word_len = syl_count;
+            }
+
+            exact.entry(py.to_string()).or_default().push(DictEntry {
+                word: word.to_string(),
+                freq,
+            });
+
+            if syl_count >= 2 && syl_count <= 6 && freq >= 50 {
+                let abbr: String = py
+                    .split(' ')
+                    .filter_map(|s| s.chars().next())
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                abbrev.entry(abbr).or_default().push(DictEntry {
+                    word: word.to_string(),
+                    freq,
+                });
+            } else if syl_count == 1 && freq >= 200 {
+                for len in 1..py.len() {
+                    let pref = &py[..len];
+                    prefix_char
+                        .entry(pref.to_string())
+                        .or_default()
+                        .push(DictEntry {
+                            word: word.to_string(),
+                            freq,
+                        });
+                }
+            }
+        }
+
+        for list in exact.values_mut() {
+            list.sort_by(|a, b| b.freq.cmp(&a.freq));
+        }
+        for list in abbrev.values_mut() {
+            list.sort_by(|a, b| b.freq.cmp(&a.freq));
+            list.truncate(16);
+        }
+        for list in prefix_char.values_mut() {
+            list.sort_by(|a, b| b.freq.cmp(&a.freq));
+            list.truncate(16);
+        }
+
+        Self {
+            exact,
+            abbrev,
+            prefix_char,
+            user_boost: HashMap::new(),
+            max_word_len: max_word_len.min(8),
+        }
+    }
+
+    pub fn load_user_dict<P: AsRef<Path>>(&mut self, path: P) {
+        if let Ok(file) = File::open(path) {
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                let mut parts = line.split('\t');
+                let (Some(py), Some(word), Some(cnt)) = (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                if let Ok(c) = cnt.trim().parse::<u64>() {
+                    self.user_boost
+                        .insert((py.to_string(), word.to_string()), c);
+                }
+            }
+        }
+    }
+
+    pub fn save_user_dict<P: AsRef<Path>>(&self, path: P) -> Result<(), std::io::Error> {
+        let mut f = File::create(path)?;
+        for ((py, word), cnt) in &self.user_boost {
+            writeln!(f, "{}\t{}\t{}", py, word, cnt)?;
+        }
+        Ok(())
+    }
+
+    pub fn record_commit(&mut self, pinyin_key: &str, word: &str) {
+        if pinyin_key.is_empty() || word.is_empty() {
+            return;
+        }
+        let entry = self
+            .user_boost
+            .entry((pinyin_key.to_string(), word.to_string()))
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    fn effective_freq(&self, py: &str, word: &str, base: u64) -> u64 {
+        let boost = self
+            .user_boost
+            .get(&(py.to_string(), word.to_string()))
+            .copied()
+            .unwrap_or(0);
+        base.saturating_add(boost.saturating_mul(250_000))
+    }
+
+    pub fn lookup_exact(&self, py: &str, limit: usize) -> Vec<(String, u64)> {
+        let mut res = Vec::new();
+        if let Some(list) = self.exact.get(py) {
+            for e in list.iter().take(limit * 2) {
+                res.push((e.word.clone(), self.effective_freq(py, &e.word, e.freq)));
+            }
+        }
+        // Also include user-learned entries not in base dict
+        for ((upy, uword), &cnt) in &self.user_boost {
+            if upy == py && !res.iter().any(|(w, _)| w == uword) {
+                res.push((uword.clone(), cnt.saturating_mul(250_000)));
+            }
+        }
+        res.sort_by(|a, b| b.1.cmp(&a.1));
+        res.truncate(limit);
+        res
+    }
+
+    pub fn lookup_abbrev(&self, syllables: &[String], limit: usize) -> Vec<(String, u64)> {
+        if syllables.len() < 2 {
+            return Vec::new();
+        }
+        let key: String = syllables
+            .iter()
+            .filter_map(|s| s.chars().next())
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let Some(list) = self.abbrev.get(&key) else {
+            return Vec::new();
+        };
+        list.iter()
+            .take(limit)
+            .map(|e| (e.word.clone(), e.freq))
+            .collect()
+    }
+
+    pub fn lookup_prefix_char(&self, prefix: &str, limit: usize) -> Vec<(String, u64)> {
+        self.prefix_char
+            .get(prefix)
+            .map(|list| {
+                list.iter()
+                    .take(limit)
+                    .map(|e| (e.word.clone(), e.freq))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Viterbi / DP decoder over a sequence of syllables to produce top-K full-sentence candidates.
+    pub fn decode_sentence(&self, syllables: &[String], top_k: usize) -> Vec<(String, f64)> {
+        let n = syllables.len();
+        if n == 0 {
+            return Vec::new();
+        }
+
+        // dp[i] holds top-K (decoded_text, score) up to syllable i
+        let mut dp: Vec<Vec<(String, f64)>> = vec![Vec::new(); n + 1];
+        dp[0].push((String::new(), 0.0));
+
+        for i in 0..n {
+            if dp[i].is_empty() {
+                continue;
+            }
+            let max_span = (n - i).min(self.max_word_len);
+            let mut found_any = false;
+
+            for span in 1..=max_span {
+                let key = syllables[i..i + span].join(" ");
+                let mut matches = self.lookup_exact(&key, if span == 1 { 6 } else { 4 });
+
+                // If last single syllable is partial (e.g. "jint" -> ["jin", "t"]), allow prefix chars
+                if matches.is_empty() && span == 1 && i + 1 == n {
+                    matches = self.lookup_prefix_char(&key, 4);
+                }
+                if matches.is_empty() {
+                    continue;
+                }
+                found_any = true;
+
+                // Phrase bonus strongly prefers multi-character dictionary words over isolated single chars
+                let span_bonus = if span > 1 { (span as f64) * 3.8 } else { 0.0 };
+
+                let prev_states = dp[i].clone();
+                for (prev_text, prev_score) in &prev_states {
+                    for (word, freq) in &matches {
+                        let log_f = ((*freq as f64) + 1.0).ln();
+                        let score = prev_score + log_f + span_bonus;
+                        let mut text = String::with_capacity(prev_text.len() + word.len());
+                        text.push_str(prev_text);
+                        text.push_str(word);
+                        dp[i + span].push((text, score));
+                    }
+                }
+            }
+
+            // Fallback: if syllable has no dictionary match, emit raw syllable with penalty
+            if !found_any {
+                let raw = &syllables[i];
+                let prev_states = dp[i].clone();
+                for (prev_text, prev_score) in prev_states {
+                    dp[i + 1].push((format!("{}{}", prev_text, raw), prev_score - 15.0));
+                }
+            }
+
+            // Prune reachable states
+            for j in (i + 1)..=(i + max_span).min(n) {
+                if dp[j].len() > top_k * 3 {
+                    dp[j].sort_by(|a, b| b.1.total_cmp(&a.1));
+                    let mut seen = HashSet::new();
+                    dp[j].retain(|(t, _)| seen.insert(t.clone()));
+                    dp[j].truncate(top_k * 2);
+                }
+            }
+        }
+
+        let mut res = std::mem::take(&mut dp[n]);
+        res.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut seen = HashSet::new();
+        res.retain(|(t, _)| seen.insert(t.clone()));
+        res.truncate(top_k);
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pinyin::segment_pinyin;
+
+    #[test]
+    fn test_viterbi_sentence_decode() {
+        let dict = Dictionary::load_fallback();
+        let syls = segment_pinyin("jintiantianqizhenhao");
+        let cands = dict.decode_sentence(&syls, 3);
+        assert!(!cands.is_empty());
+        assert_eq!(cands[0].0, "今天天气真好");
+    }
+
+    #[test]
+    fn test_abbrev_lookup() {
+        let dict = Dictionary::load_fallback();
+        let syls = segment_pinyin("nh");
+        let cands = dict.lookup_abbrev(&syls, 5);
+        assert!(cands.iter().any(|(w, _)| w == "你好"));
+    }
+
+    #[test]
+    fn test_user_learning_boost() {
+        let mut dict = Dictionary::load_fallback();
+        dict.record_commit("xian", "现");
+        let cands = dict.lookup_exact("xian", 3);
+        assert_eq!(cands[0].0, "现");
+    }
+}

@@ -1,0 +1,378 @@
+#include "TextService.h"
+#include "EditSession.h"
+
+QingyuTextService::QingyuTextService() {
+    DllAddRef();
+}
+
+QingyuTextService::~QingyuTextService() {
+    SetComposition(nullptr);
+    m_candWnd.Destroy();
+    DllRelease();
+}
+
+STDMETHODIMP QingyuTextService::QueryInterface(REFIID riid, void** ppvObj) {
+    if (!ppvObj) return E_INVALIDARG;
+    *ppvObj = nullptr;
+    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfTextInputProcessor)) {
+        *ppvObj = static_cast<ITfTextInputProcessor*>(this);
+    } else if (IsEqualIID(riid, IID_ITfTextInputProcessorEx)) {
+        *ppvObj = static_cast<ITfTextInputProcessorEx*>(this);
+    } else if (IsEqualIID(riid, IID_ITfThreadMgrEventSink)) {
+        *ppvObj = static_cast<ITfThreadMgrEventSink*>(this);
+    } else if (IsEqualIID(riid, IID_ITfKeyEventSink)) {
+        *ppvObj = static_cast<ITfKeyEventSink*>(this);
+    } else if (IsEqualIID(riid, IID_ITfCompositionSink)) {
+        *ppvObj = static_cast<ITfCompositionSink*>(this);
+    } else {
+        return E_NOINTERFACE;
+    }
+    AddRef();
+    return S_OK;
+}
+
+STDMETHODIMP_(ULONG) QingyuTextService::AddRef() {
+    return (ULONG)m_refCount.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+STDMETHODIMP_(ULONG) QingyuTextService::Release() {
+    long c = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (c == 0) delete this;
+    return (ULONG)c;
+}
+
+STDMETHODIMP QingyuTextService::Activate(ITfThreadMgr* ptim, TfClientId tid) {
+    return ActivateEx(ptim, tid, 0);
+}
+
+STDMETHODIMP QingyuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) {
+    m_threadMgr = ptim;
+    if (m_threadMgr) m_threadMgr->AddRef();
+    m_clientId = tid;
+
+    ITfSource* source = nullptr;
+    if (m_threadMgr && SUCCEEDED(m_threadMgr->QueryInterface(IID_ITfSource, (void**)&source)) && source) {
+        source->AdviseSink(IID_ITfThreadMgrEventSink, static_cast<ITfThreadMgrEventSink*>(this), &m_threadMgrSinkCookie);
+        source->Release();
+    }
+
+    ITfKeystrokeMgr* keyMgr = nullptr;
+    if (m_threadMgr && SUCCEEDED(m_threadMgr->QueryInterface(IID_ITfKeystrokeMgr, (void**)&keyMgr)) && keyMgr) {
+        keyMgr->AdviseKeyEventSink(m_clientId, static_cast<ITfKeyEventSink*>(this), TRUE);
+        keyMgr->Release();
+    }
+
+    m_candWnd.Create();
+    m_candWnd.SetPollCallback([this]() { PollAsyncFromDaemon(); });
+    return S_OK;
+}
+
+STDMETHODIMP QingyuTextService::Deactivate() {
+    m_candWnd.Hide();
+    m_candWnd.Destroy();
+    SetComposition(nullptr);
+
+    if (m_threadMgr) {
+        ITfKeystrokeMgr* keyMgr = nullptr;
+        if (SUCCEEDED(m_threadMgr->QueryInterface(IID_ITfKeystrokeMgr, (void**)&keyMgr)) && keyMgr) {
+            keyMgr->UnadviseKeyEventSink(m_clientId);
+            keyMgr->Release();
+        }
+        if (m_threadMgrSinkCookie != TF_INVALID_COOKIE) {
+            ITfSource* source = nullptr;
+            if (SUCCEEDED(m_threadMgr->QueryInterface(IID_ITfSource, (void**)&source)) && source) {
+                source->UnadviseSink(m_threadMgrSinkCookie);
+                source->Release();
+            }
+            m_threadMgrSinkCookie = TF_INVALID_COOKIE;
+        }
+        m_threadMgr->Release();
+        m_threadMgr = nullptr;
+    }
+    m_clientId = TF_CLIENTID_NULL;
+    return S_OK;
+}
+
+STDMETHODIMP QingyuTextService::OnSetFocus(ITfDocumentMgr*, ITfDocumentMgr*) {
+    m_ghostText.clear();
+    if (!IsComposing()) {
+        m_candWnd.Hide();
+    }
+    return S_OK;
+}
+
+STDMETHODIMP QingyuTextService::OnCompositionTerminated(TfEditCookie, ITfComposition*) {
+    SetComposition(nullptr);
+    m_pinyin.clear();
+    m_candidates.clear();
+    m_candWnd.Hide();
+    return S_OK;
+}
+
+void QingyuTextService::SetComposition(ITfComposition* comp) {
+    if (m_composition) m_composition->Release();
+    m_composition = comp;
+    if (m_composition) m_composition->AddRef();
+}
+
+void QingyuTextService::UpdateCaretRect(const RECT& rc) {
+    m_caretRect = rc;
+}
+
+static bool IsModifierPressed() {
+    return (GetKeyState(VK_CONTROL) & 0x8000) != 0 || (GetKeyState(VK_MENU) & 0x8000) != 0;
+}
+
+STDMETHODIMP QingyuTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM, BOOL* pfEaten) {
+    *pfEaten = FALSE;
+    if (IsModifierPressed()) return S_OK;
+
+    if (wParam == VK_SHIFT) {
+        m_shiftDownAlone = true;
+        return S_OK;
+    }
+    m_shiftDownAlone = false;
+
+    if (!m_chineseMode) return S_OK;
+
+    // Tab accepts active ghost text when not composing
+    if (!IsComposing() && !m_ghostText.empty() && wParam == VK_TAB) {
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+
+    // Letters A-Z start or continue composition
+    if (wParam >= 'A' && wParam <= 'Z') {
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+
+    if (IsComposing()) {
+        if (wParam == VK_BACK || wParam == VK_SPACE || wParam == VK_RETURN || wParam == VK_ESCAPE ||
+            wParam == VK_OEM_7 || wParam == VK_OEM_MINUS || wParam == VK_OEM_PLUS ||
+            wParam == VK_OEM_COMMA || wParam == VK_OEM_PERIOD ||
+            (wParam >= '1' && wParam <= '5')) {
+            *pfEaten = TRUE;
+        }
+    }
+    return S_OK;
+}
+
+STDMETHODIMP QingyuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOOL* pfEaten) {
+    *pfEaten = FALSE;
+    if (IsModifierPressed() || !m_chineseMode) return S_OK;
+
+    // Accept ghost text on Tab
+    if (!IsComposing() && !m_ghostText.empty() && wParam == VK_TAB) {
+        *pfEaten = TRUE;
+        AcceptGhostText(pic);
+        return S_OK;
+    }
+
+    // Any other non-composing key dismisses ghost text
+    if (!IsComposing() && !m_ghostText.empty()) {
+        m_ghostText.clear();
+        m_candWnd.Hide();
+    }
+
+    if (wParam >= 'A' && wParam <= 'Z') {
+        *pfEaten = TRUE;
+        char ch = (char)('a' + (wParam - 'A'));
+        m_pinyin.push_back(ch);
+        m_page = 0;
+        QueryAndRefresh(pic);
+        return S_OK;
+    }
+
+    if (!IsComposing()) return S_OK;
+
+    *pfEaten = TRUE;
+    if (wParam == VK_OEM_7) {
+        m_pinyin.push_back('\'');
+        m_page = 0;
+        QueryAndRefresh(pic);
+    } else if (wParam == VK_BACK) {
+        if (!m_pinyin.empty()) m_pinyin.pop_back();
+        m_page = 0;
+        if (m_pinyin.empty()) {
+            CancelComposition(pic);
+        } else {
+            QueryAndRefresh(pic);
+        }
+    } else if (wParam == VK_ESCAPE) {
+        CancelComposition(pic);
+    } else if (wParam == VK_SPACE) {
+        CommitCandidate(pic, 0);
+    } else if (wParam >= '1' && wParam <= '5') {
+        CommitCandidate(pic, (size_t)(wParam - '1'));
+    } else if (wParam == VK_RETURN) {
+        CommitRaw(pic);
+    } else if (wParam == VK_OEM_MINUS || wParam == VK_OEM_COMMA) {
+        if (m_page > 0) {
+            m_page--;
+            QueryAndRefresh(pic);
+        }
+    } else if (wParam == VK_OEM_PLUS || wParam == VK_OEM_PERIOD) {
+        m_page++;
+        QueryAndRefresh(pic);
+    } else {
+        *pfEaten = FALSE;
+    }
+    return S_OK;
+}
+
+STDMETHODIMP QingyuTextService::OnTestKeyUp(ITfContext*, WPARAM wParam, LPARAM, BOOL* pfEaten) {
+    *pfEaten = FALSE;
+    if (wParam == VK_SHIFT && m_shiftDownAlone && !IsComposing()) {
+        *pfEaten = TRUE;
+    }
+    return S_OK;
+}
+
+STDMETHODIMP QingyuTextService::OnKeyUp(ITfContext*, WPARAM wParam, LPARAM, BOOL* pfEaten) {
+    *pfEaten = FALSE;
+    if (wParam == VK_SHIFT && m_shiftDownAlone && !IsComposing()) {
+        m_shiftDownAlone = false;
+        m_chineseMode = !m_chineseMode;
+        m_ghostText.clear();
+        m_candWnd.Hide();
+        *pfEaten = TRUE;
+    }
+    return S_OK;
+}
+
+void QingyuTextService::QueryAndRefresh(ITfContext* pic) {
+    uint64_t seq = ++m_seq;
+    QueryReply reply;
+    if (m_pipe.Query(seq, m_pinyin, "", m_page, 5, reply)) {
+        m_preedit = reply.preedit.empty() ? Utf8ToWide(m_pinyin) : reply.preedit;
+        m_candidates = std::move(reply.candidates);
+        m_pendingAsyncSeq = reply.ai_pending ? seq : 0;
+        m_pendingIsGhost = false;
+    } else {
+        m_preedit = Utf8ToWide(m_pinyin);
+        m_candidates.clear();
+        m_candidates.push_back({m_preedit, L"offline", false});
+        m_pendingAsyncSeq = 0;
+    }
+
+    auto* es = new UpdateCompositionEditSession(this, pic, m_preedit, false, L"");
+    HRESULT hrSession = S_OK;
+    pic->RequestEditSession(m_clientId, es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+    es->Release();
+
+    m_candWnd.Update(m_preedit, m_candidates, L"", m_pendingAsyncSeq != 0, m_caretRect);
+    if (m_pendingAsyncSeq != 0) {
+        m_candWnd.StartAsyncPollTimer();
+    } else {
+        m_candWnd.StopAsyncPollTimer();
+    }
+}
+
+void QingyuTextService::CommitCandidate(ITfContext* pic, size_t index) {
+    std::wstring text;
+    if (index < m_candidates.size()) {
+        text = m_candidates[index].text;
+    } else if (!m_candidates.empty()) {
+        text = m_candidates[0].text;
+    } else {
+        text = Utf8ToWide(m_pinyin);
+    }
+
+    std::string rawPy = m_pinyin;
+    m_pinyin.clear();
+    m_candidates.clear();
+    m_page = 0;
+    m_candWnd.Hide();
+
+    auto* es = new UpdateCompositionEditSession(this, pic, L"", true, text);
+    HRESULT hrSession = S_OK;
+    pic->RequestEditSession(m_clientId, es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+    es->Release();
+
+    uint64_t commitSeq = 0;
+    bool aiPending = false;
+    if (m_pipe.Commit(rawPy, text, "", commitSeq, aiPending) && aiPending) {
+        m_pendingAsyncSeq = commitSeq;
+        m_pendingIsGhost = true;
+        m_candWnd.StartAsyncPollTimer();
+    }
+}
+
+void QingyuTextService::CommitRaw(ITfContext* pic) {
+    std::wstring text = Utf8ToWide(m_pinyin);
+    m_pinyin.clear();
+    m_candidates.clear();
+    m_page = 0;
+    m_candWnd.Hide();
+
+    auto* es = new UpdateCompositionEditSession(this, pic, L"", true, text);
+    HRESULT hrSession = S_OK;
+    pic->RequestEditSession(m_clientId, es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+    es->Release();
+}
+
+void QingyuTextService::CancelComposition(ITfContext* pic) {
+    m_pinyin.clear();
+    m_candidates.clear();
+    m_page = 0;
+    m_pendingAsyncSeq = 0;
+    m_candWnd.Hide();
+
+    auto* es = new UpdateCompositionEditSession(this, pic, L"", true, L"");
+    HRESULT hrSession = S_OK;
+    pic->RequestEditSession(m_clientId, es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+    es->Release();
+}
+
+void QingyuTextService::AcceptGhostText(ITfContext* pic) {
+    std::wstring ghost = m_ghostText;
+    m_ghostText.clear();
+    m_candWnd.Hide();
+    if (ghost.empty()) return;
+
+    auto* es = new InsertTextEditSession(this, pic, ghost);
+    HRESULT hrSession = S_OK;
+    pic->RequestEditSession(m_clientId, es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+    es->Release();
+
+    uint64_t commitSeq = 0;
+    bool aiPending = false;
+    if (m_pipe.Commit("", ghost, "", commitSeq, aiPending) && aiPending) {
+        m_pendingAsyncSeq = commitSeq;
+        m_pendingIsGhost = true;
+        m_candWnd.StartAsyncPollTimer();
+    }
+}
+
+void QingyuTextService::PollAsyncFromDaemon() {
+    if (m_pendingAsyncSeq == 0) {
+        m_candWnd.StopAsyncPollTimer();
+        return;
+    }
+
+    AsyncReply reply;
+    if (!m_pipe.PollAsync(m_pendingAsyncSeq, reply)) {
+        m_candWnd.StopAsyncPollTimer();
+        m_pendingAsyncSeq = 0;
+        return;
+    }
+    if (!reply.ready) return;
+
+    m_candWnd.StopAsyncPollTimer();
+    m_pendingAsyncSeq = 0;
+
+    if (m_pendingIsGhost) {
+        if (!IsComposing() && !reply.ghost_text.empty()) {
+            m_ghostText = reply.ghost_text;
+            m_candWnd.ShowGhostOnly(m_ghostText, m_caretRect);
+        }
+    } else if (IsComposing()) {
+        if (reply.has_ai_candidate && !reply.ai_candidate.text.empty()) {
+            // Promote AI candidate to #1
+            m_candidates.insert(m_candidates.begin(), reply.ai_candidate);
+            if (m_candidates.size() > 5) m_candidates.resize(5);
+        }
+        m_candWnd.Update(m_preedit, m_candidates, L"", false, m_caretRect);
+    }
+}
