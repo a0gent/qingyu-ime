@@ -151,6 +151,19 @@ impl ImeEngine {
             }
         }
 
+        // 5b. Trailing partial-syllable single chars (e.g. last syllable "z" -> 在/这/择/址)
+        // so an incomplete final syllable still offers char-by-char choices in
+        // addition to the prefix-matched full phrases above.
+        if primary.len() >= 2 {
+            if let Some(last_syl) = primary.last() {
+                if !crate::pinyin::is_valid_syllable(last_syl) {
+                    for (ch, _) in self.dict.lookup_prefix_char(last_syl, 12) {
+                        push_unique(ch, String::new());
+                    }
+                }
+            }
+        }
+
         // 6. Fallback raw pinyin so user can always commit English/raw text
         push_unique(raw_pinyin.to_string(), "raw".to_string());
 
@@ -214,5 +227,33 @@ mod tests {
         let texts: Vec<&str> = res.candidates.iter().map(|c| c.text.as_str()).collect();
         assert!(texts.contains(&"先"));
         assert!(texts.contains(&"西安"));
+    }
+
+    #[test]
+    fn test_trailing_partial_syllable_surfaces_full_phrase() {
+        let entries = [
+            "yu ce xuan ze\t预测选择\t90000",
+            "yu ce xuan zhi\t预测选址\t80000",
+            "ze\t择\t300000",
+            "zhi\t址\t250000",
+            "yu\t预\t400000",
+            "ce\t测\t350000",
+            "xuan\t选\t400000",
+            "zai\t在\t500000",
+            "zhe\t这\t450000",
+        ];
+        let dict = Dictionary::from_lines(entries.into_iter().map(String::from));
+        let engine = ImeEngine::new(dict, EngineConfig::default());
+        let res = engine.query_fast("yucexuanz", 0, 40);
+        assert_eq!(res.preedit, "yu'ce'xuan'z");
+        let texts: Vec<&str> = res.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert!(
+            texts.contains(&"预测选择"),
+            "expected 预测选择 in fast-track candidates: {:?}",
+            texts
+        );
+        // Single-char fallbacks (在 / 这) must remain available too.
+        assert!(texts.contains(&"在"));
+        assert!(texts.contains(&"这"));
     }
 }

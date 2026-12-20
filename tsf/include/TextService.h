@@ -51,6 +51,10 @@ public:
     ITfComposition* GetComposition() const { return m_composition; }
     void SetComposition(ITfComposition* comp);
     void UpdateCaretRect(const RECT& rc);
+    void SetSurroundingContext(const std::string& utf8);
+    const std::string& SurroundingContext() const { return m_surrounding; }
+    const RECT& CaretRect() const { return m_caretRect; }
+    void NotifyFocusState(bool focused, const RECT& caret);
     uint64_t FocusGeneration() const { return m_focusGeneration; }
 
 private:
@@ -63,6 +67,7 @@ private:
     void ResetInput();
     void AcceptGhostText(ITfContext* pic);
     void PollAsyncFromDaemon();
+    void RequestFocusState(bool focused, ITfContext* context);
 
     std::atomic<long> m_refCount{1};
     ITfThreadMgr* m_threadMgr = nullptr;
@@ -85,5 +90,6 @@ private:
     std::wstring m_preedit;
     std::vector<CandidateItem> m_candidates;
     std::wstring m_ghostText;
+    std::string m_surrounding;
     RECT m_caretRect = {200, 200, 202, 224};
 };

@@ -32,6 +32,13 @@ pub enum DaemonRequest {
         context: String,
     },
     ClearContext,
+    FocusState {
+        focused: bool,
+        caret_left: i32,
+        caret_top: i32,
+        caret_right: i32,
+        caret_bottom: i32,
+    },
     Status,
     SwitchModel {
         tier: String,

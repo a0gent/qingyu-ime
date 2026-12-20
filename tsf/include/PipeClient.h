@@ -13,6 +13,7 @@ public:
     bool PollAsync(uint64_t seq, AsyncReply& out);
     bool Commit(const std::string& pinyin, const std::wstring& text, const std::string& context,
                 uint64_t& outSeq, bool& outAiPending);
+    bool SendFocusState(bool focused, const RECT& caret);
     void ClearContext();
 
 private:

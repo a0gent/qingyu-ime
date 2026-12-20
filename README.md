@@ -15,6 +15,19 @@
   - 支持 **自动 Vulkan 显卡优先（核显/独显通吃，启动失败自动回退 CPU）** 与 **纯 CPU 模式** 一键切换。
   - 闲置 3 分钟 / 5 分钟自动卸载推理进程，释放内存归零。
 
+## v0.2.0 新特性
+- **离线语音输入（SenseVoiceSmall int8）**：`waveIn` 直接采集 16kHz/16bit 单声道（零外部音频 DLL），`sherpa-onnx-offline.exe` 本地识别，静音约 1.5s 自动结束；识别结果经 `SendInput` 注入当前输入框并回写 IME 上文。
+- **真实上文语境 + 更强 AI 预测**：TSF 实时读取光标前约 80 字上文，快轨支持尾部不完整音节前缀匹配（如 `yucexuanz` → `预测选择`），AI 重排与 `Tab` 灰字续写都基于真实上下文。
+- **悬浮触控条（进输入框显示）**：`WS_EX_NOACTIVATE` 不抢焦点，`⌨ 键盘` / `🎤 语音` 两键 + 拖动把手；托盘菜单可关闭（`悬浮触控按钮`，默认开启）。
+- **屏幕键盘增强**：可任意拖动 + 八方向自由缩放（边框/四角约 8px，不抢焦点），可跟随焦点自动显隐（托盘菜单 `屏幕键盘仅在输入框显示`，默认开启），新增 `🎤 语音` 键。
+- **全局快捷键**：
+  - `Ctrl+Alt+V`：开关离线语音输入
+  - `Ctrl+Alt+K`：开关屏幕键盘
+
+### 语音模型目录（`asr/`）
+- 完整包 `QingyuIME-win-x64-full.zip` 已内置 `asr/sherpa-onnx-offline.exe`、`asr/sherpa-onnx-c-api.dll`、`asr/model.int8.onnx`、`asr/tokens.txt`（模型约 230MB）。
+- 轻量包 `QingyuIME-win-x64-lite.zip` 不含模型，向 `asr/` 放入 `model.int8.onnx` 与 `tokens.txt` 即可启用离线语音。
+
 ## 快速上手
 1. 在 [Releases](../../releases) 下载 `QingyuIME-win-x64-full.zip`（内置引擎 + 词库 + 双档模型，解压即用）。
 2. 双击 **`install.bat`**（自动请求管理员权限配置 UWP 沙盒只读权限并 `regsvr32` 注册 TSF，随后启动托盘后台）。

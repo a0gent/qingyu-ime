@@ -247,6 +247,17 @@ bool PipeClient::Commit(const std::string& pinyin, const std::wstring& text, con
     return true;
 }
 
+bool PipeClient::SendFocusState(bool focused, const RECT& caret) {
+    std::ostringstream oss;
+    oss << "{\"op\":\"focus_state\",\"focused\":" << (focused ? "true" : "false")
+        << ",\"caret_left\":" << caret.left
+        << ",\"caret_top\":" << caret.top
+        << ",\"caret_right\":" << caret.right
+        << ",\"caret_bottom\":" << caret.bottom << "}";
+    std::string resp;
+    return SendAndReceive(oss.str(), resp);
+}
+
 void PipeClient::ClearContext() {
     std::string resp;
     SendAndReceive("{\"op\":\"clear_context\"}", resp);

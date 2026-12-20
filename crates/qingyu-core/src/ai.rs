@@ -112,21 +112,30 @@ impl LlmClient {
         }
     }
 
-    /// Rerank / correct a multi-syllable full-pinyin input using preceding context and fast-track candidates.
+    /// Rerank / correct a full-pinyin input using preceding context and fast-track candidates.
+    ///
+    /// Starts at two syllables whenever non-empty context is available so short
+    /// phrases can still benefit from the contextual slow-track pass.
     pub fn rerank_pinyin(
         &self,
         context: &str,
         syllables: &[String],
         fast_candidates: &[String],
     ) -> Option<AiRerankResult> {
-        if !self.config.enable_rerank || syllables.len() < 3 || fast_candidates.is_empty() {
+        if !self.config.enable_rerank || fast_candidates.is_empty() {
+            return None;
+        }
+        let has_context = !context.trim().is_empty();
+        if syllables.len() < 3 && !(syllables.len() >= 2 && has_context) {
             return None;
         }
         let started = Instant::now();
+        // Widen the pool so prefix-matched / lower-ranked Viterbi candidates can
+        // still be rescued by the LLM using context.
         let candidates: Vec<_> = fast_candidates
             .iter()
-            .filter(|text| text.chars().count() == syllables.len() && text.chars().all(is_cjk))
-            .take(5)
+            .filter(|text| text.chars().all(is_cjk))
+            .take(8)
             .collect();
         if candidates.is_empty() {
             return None;
@@ -137,13 +146,23 @@ impl LlmClient {
             .map(|(i, text)| format!("{}. {}", i + 1, text))
             .collect::<Vec<_>>()
             .join("\n");
-        let prompt = format!(
-            "根据上文和拼音，选择最自然的中文候选，只回答候选编号。\n上文：{}\n拼音：{}\n{}",
-            tail_chars(context, 40),
-            syllables.join(" "),
-            options
-        );
-        let grammar = format!("root ::= [{}]", &"12345"[..candidates.len()]);
+
+        let context_tail = tail_chars(context, 80);
+        let prompt = if has_context {
+            format!(
+                "你是中文输入法助手。根据上文语境，从候选中选出最自然、最连贯的一项，只回答候选编号。\n上文：{}\n拼音：{}\n{}",
+                context_tail,
+                syllables.join(" "),
+                options
+            )
+        } else {
+            format!(
+                "你是中文输入法助手。根据拼音从候选中选出最自然的一项，只回答候选编号。\n拼音：{}\n{}",
+                syllables.join(" "),
+                options
+            )
+        };
+        let grammar = format!("root ::= [{}]", &"12345678"[..candidates.len()]);
         let output = self.chat(&prompt, 4, Some(&grammar))?;
         let index = output.trim().parse::<usize>().ok()?.checked_sub(1)?;
         let cleaned = candidates.get(index)?.to_string();
@@ -154,25 +173,25 @@ impl LlmClient {
         })
     }
 
-    /// Predict Copilot-style inline ghost text continuation from recent committed context.
+    /// Predict Copilot-style inline ghost text continuation from recent surrounding context.
     pub fn predict_ghost(&self, context: &str) -> Option<AiRerankResult> {
         if !self.config.enable_ghost {
             return None;
         }
-        let ctx_tail = tail_chars(context, 80);
+        let ctx_tail = tail_chars(context, 120);
         if ctx_tail.chars().count() < 2 {
             return None;
         }
         let started = Instant::now();
 
         let prompt = format!(
-            "接着写完下面的中文，只给出后续几个汉字，不要重复原文，不要解释。\n{}",
+            "你是中文输入法续写助手。根据上文续写最自然的后续内容，只输出 2 到 14 个汉字的续写文字，不要重复上文，不要解释。\n上文：{}",
             ctx_tail
         );
-        let output = self.chat(&prompt, 24, None)?;
+        let output = self.chat(&prompt, 32, None)?;
         let cleaned = ghost_continuation(&output, ctx_tail);
         let len = cleaned.chars().count();
-        if len < 2 || !cleaned.chars().any(is_cjk) {
+        if !(2..=14).contains(&len) || !cleaned.chars().any(is_cjk) {
             return None;
         }
 
@@ -203,7 +222,7 @@ pub fn sanitize_cjk_output(raw: &str) -> String {
     let trimmed = strip_think_tags(raw);
     trimmed
         .trim()
-        .trim_matches(|c| matches!(c, '"' | '\'' | '“' | '”' | '「' | '」' | '：' | ':'))
+        .trim_matches(|c| matches!(c, '"' | '\'' | '\u{201c}' | '\u{201d}' | '\u{300c}' | '\u{300d}' | '\u{ff1a}' | ':'))
         .chars()
         .take_while(|&c| is_cjk(c))
         .collect()
@@ -216,15 +235,41 @@ pub fn sanitize_ghost_output(raw: &str) -> String {
 fn ghost_continuation(raw: &str, context: &str) -> String {
     let trimmed = strip_think_tags(raw);
     let line = trimmed.trim().lines().next().unwrap_or("");
-    let line = line.trim_matches(|c| matches!(c, '"' | '“' | '”' | '「' | '」'));
-    line.strip_prefix(context)
-        .unwrap_or(line)
-        .trim_start()
+    let line = line.trim_matches(|c| {
+        matches!(c, '"' | '\u{201c}' | '\u{201d}' | '\u{300c}' | '\u{300d}' | '\u{ff1a}' | ':')
+    });
+    let line = strip_repeated_tail(line, context);
+    line.trim_start()
         .chars()
-        .take(16)
+        .take(14)
         .collect::<String>()
         .trim_end()
         .to_string()
+}
+
+/// Remove any trailing substring of `context` that the model echoed at the
+/// start of `line`, so ghost text never repeats the tail of the surrounding text.
+fn strip_repeated_tail<'a>(line: &'a str, context: &str) -> &'a str {
+    if context.is_empty() {
+        return line;
+    }
+    let ctx_chars: Vec<char> = context.chars().collect();
+    let line_chars: Vec<char> = line.chars().collect();
+    // Cap the overlap we consider so a long context cannot swallow a legitimate continuation.
+    let max = ctx_chars.len().min(line_chars.len()).min(16);
+    let mut best = 0usize;
+    for len in 1..=max {
+        if ctx_chars[ctx_chars.len() - len..] == line_chars[..len] {
+            best = len;
+        }
+    }
+    if best == 0 {
+        return line;
+    }
+    match line.char_indices().nth(best) {
+        Some((idx, _)) => &line[idx..],
+        None => "",
+    }
 }
 
 fn strip_think_tags(raw: &str) -> &str {
@@ -244,7 +289,7 @@ mod tests {
     #[test]
     fn test_sanitize_outputs() {
         assert_eq!(
-            sanitize_cjk_output(" “今天天气真好”\n解释..."),
+            sanitize_cjk_output(" \u{201c}今天天气真好\u{201d}\n解释..."),
             "今天天气真好"
         );
         assert_eq!(
@@ -259,5 +304,22 @@ mod tests {
             sanitize_ghost_output("我觉得可以试试\n第二行"),
             "我觉得可以试试"
         );
+    }
+
+    #[test]
+    fn test_ghost_strips_repeated_context_tail() {
+        // The model echoes the last two characters of context before continuing.
+        let context = "我想去北京";
+        let cleaned = ghost_continuation("北京旅游", context);
+        assert_eq!(cleaned, "旅游");
+
+        // No overlap: unchanged.
+        assert_eq!(ghost_continuation("天气不错", context), "天气不错");
+    }
+
+    #[test]
+    fn test_ghost_length_is_capped() {
+        let long = "一二三四五六七八九十一二三四五六七八九十";
+        assert!(ghost_continuation(long, "").chars().count() <= 14);
     }
 }

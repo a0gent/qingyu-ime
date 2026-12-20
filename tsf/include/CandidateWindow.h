@@ -17,6 +17,7 @@ public:
                 bool aiPending,
                 const RECT& caretRect);
     void ShowGhostOnly(const std::wstring& ghostText, const RECT& caretRect);
+    void Reposition(const RECT& caretRect);
     void Hide();
 
     void SetPollCallback(std::function<void()> cb);
@@ -29,6 +30,7 @@ private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     void OnPaint(HDC hdc);
     void ResizeAndPosition(const RECT& caretRect);
+    static RECT NormalizeCaretRect(const RECT& caretRect);
 
     HWND m_hwnd = nullptr;
     HFONT m_font = nullptr;

@@ -71,6 +71,7 @@ STDMETHODIMP QingyuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, D
 }
 
 STDMETHODIMP QingyuTextService::Deactivate() {
+    NotifyFocusState(false, m_caretRect);
     CancelOnFocusLoss();
     m_candWnd.Destroy();
 
@@ -95,13 +96,38 @@ STDMETHODIMP QingyuTextService::Deactivate() {
     return S_OK;
 }
 
-STDMETHODIMP QingyuTextService::OnSetFocus(ITfDocumentMgr*, ITfDocumentMgr*) {
-    CancelOnFocusLoss();
+STDMETHODIMP QingyuTextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr*) {
+    if (pdimFocus) {
+        // Editable TSF document gained focus: refresh caret/context and notify daemon.
+        ITfContext* pic = nullptr;
+        if (SUCCEEDED(pdimFocus->GetTop(&pic)) && pic) {
+            RequestFocusState(true, pic);
+            pic->Release();
+        } else {
+            NotifyFocusState(true, m_caretRect);
+        }
+    } else {
+        NotifyFocusState(false, m_caretRect);
+        CancelOnFocusLoss();
+    }
     return S_OK;
 }
 
 STDMETHODIMP QingyuTextService::OnSetFocus(BOOL fForeground) {
-    if (!fForeground) CancelOnFocusLoss();
+    if (fForeground) {
+        ITfDocumentMgr* pdim = nullptr;
+        if (m_threadMgr && SUCCEEDED(m_threadMgr->GetFocus(&pdim)) && pdim) {
+            ITfContext* pic = nullptr;
+            if (SUCCEEDED(pdim->GetTop(&pic)) && pic) {
+                RequestFocusState(true, pic);
+                pic->Release();
+            }
+            pdim->Release();
+        }
+    } else {
+        NotifyFocusState(false, m_caretRect);
+        CancelOnFocusLoss();
+    }
     return S_OK;
 }
 
@@ -158,6 +184,24 @@ void QingyuTextService::CancelOnFocusLoss() {
 
 void QingyuTextService::UpdateCaretRect(const RECT& rc) {
     m_caretRect = rc;
+    if (m_candWnd.IsVisible()) {
+        m_candWnd.Reposition(rc);
+    }
+}
+
+void QingyuTextService::SetSurroundingContext(const std::string& utf8) {
+    m_surrounding = utf8;
+}
+
+void QingyuTextService::NotifyFocusState(bool focused, const RECT& caret) {
+    m_pipe.SendFocusState(focused, caret);
+}
+
+void QingyuTextService::RequestFocusState(bool focused, ITfContext* context) {
+    auto* session = new FocusUpdateEditSession(this, context, focused);
+    HRESULT hrSession = S_OK;
+    context->RequestEditSession(m_clientId, session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+    session->Release();
 }
 
 static bool IsModifierPressed() {
@@ -285,7 +329,7 @@ STDMETHODIMP QingyuTextService::OnKeyUp(ITfContext*, WPARAM wParam, LPARAM, BOOL
 void QingyuTextService::QueryAndRefresh(ITfContext* pic) {
     uint64_t seq = (uint64_t{GetCurrentProcessId()} << 32) | ++g_querySeq;
     QueryReply reply;
-    if (m_pipe.Query(seq, m_pinyin, "", m_page, 5, reply)) {
+    if (m_pipe.Query(seq, m_pinyin, m_surrounding, m_page, 5, reply)) {
         m_preedit = reply.preedit.empty() ? Utf8ToWide(m_pinyin) : reply.preedit;
         m_candidates = std::move(reply.candidates);
         m_pendingAsyncSeq = reply.ai_pending ? seq : 0;
@@ -330,7 +374,7 @@ void QingyuTextService::CommitCandidate(ITfContext* pic, size_t index) {
 
     uint64_t commitSeq = 0;
     bool aiPending = false;
-    if (m_pipe.Commit(rawPy, text, "", commitSeq, aiPending) && aiPending) {
+    if (m_pipe.Commit(rawPy, text, m_surrounding, commitSeq, aiPending) && aiPending) {
         m_pendingAsyncSeq = commitSeq;
         m_pendingIsGhost = true;
         m_candWnd.StartAsyncPollTimer();
@@ -369,7 +413,7 @@ void QingyuTextService::AcceptGhostText(ITfContext* pic) {
 
     uint64_t commitSeq = 0;
     bool aiPending = false;
-    if (m_pipe.Commit("", ghost, "", commitSeq, aiPending) && aiPending) {
+    if (m_pipe.Commit("", ghost, m_surrounding, commitSeq, aiPending) && aiPending) {
         m_pendingAsyncSeq = commitSeq;
         m_pendingIsGhost = true;
         m_candWnd.StartAsyncPollTimer();

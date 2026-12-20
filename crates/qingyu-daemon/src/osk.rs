@@ -31,6 +31,8 @@ pub enum KeyAction {
     ToggleSymbols,
     /// Send a standalone VK_SHIFT tap to toggle QingyuIME's Chinese/English mode.
     ToggleCnEn,
+    /// Trigger offline voice input (SenseVoiceSmall).
+    Voice,
     /// Hide the on-screen keyboard window.
     Close,
 }
@@ -60,7 +62,11 @@ impl KeyRect {
 
 pub const DEFAULT_OSK_WIDTH: i32 = 820;
 pub const DEFAULT_OSK_HEIGHT: i32 = 340;
+pub const MIN_OSK_WIDTH: i32 = 420;
+pub const MIN_OSK_HEIGHT: i32 = 200;
 pub const HEADER_HEIGHT: i32 = 36;
+const RESIZE_MARGIN: i32 = 8;
+const HEADER_BTN_W: i32 = 34;
 const OUTER_PAD: i32 = 10;
 const KEY_GAP: i32 = 6;
 
@@ -266,8 +272,9 @@ pub fn build_rows(layer: KeyboardLayer, shift: bool) -> Vec<Vec<KeySpec>> {
 pub fn compute_layout(width: i32, height: i32, layer: KeyboardLayer, shift: bool) -> Vec<KeyRect> {
     let mut keys = Vec::new();
 
-    // Header close button in top-right corner
-    let close_w = 34;
+    // Header buttons in top-right corner: voice (left) and close (right).
+    let close_w = HEADER_BTN_W;
+    let voice_w = HEADER_BTN_W;
     let close_h = HEADER_HEIGHT - 8;
     keys.push(KeyRect {
         x: width - OUTER_PAD - close_w,
@@ -275,6 +282,13 @@ pub fn compute_layout(width: i32, height: i32, layer: KeyboardLayer, shift: bool
         w: close_w,
         h: close_h,
         spec: special_key("✕", 1.0, KeyTone::Danger, KeyAction::Close),
+    });
+    keys.push(KeyRect {
+        x: width - OUTER_PAD - close_w - voice_w - KEY_GAP,
+        y: 4,
+        w: voice_w,
+        h: close_h,
+        spec: special_key("🎤", 1.0, KeyTone::Accent, KeyAction::Voice),
     });
 
     let rows = build_rows(layer, shift);
@@ -325,10 +339,11 @@ mod win {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
-        RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
-        FW_NORMAL, FW_SEMIBOLD, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
+        InvalidateRect, MonitorFromPoint, RoundRect, SelectObject, SetBkMode, SetTextColor,
+        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT,
+        DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -336,15 +351,30 @@ mod win {
         KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowRect,
-        IsWindowVisible, LoadCursorW, RegisterClassW, SetWindowPos, ShowWindow,
-        SystemParametersInfoW, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SPI_GETWORKAREA, SWP_NOACTIVATE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
+        GetWindowRect, IsWindowVisible, LoadCursorW, RegisterClassW, SetCursor, SetWindowPos,
+        ShowWindow, SystemParametersInfoW, HWND_TOPMOST, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+        HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_SIZENESW,
+        IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MA_NOACTIVATE, SPI_GETWORKAREA, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_CAPTURECHANGED,
         WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-        WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
 
     const OSK_CLASS: &str = "QingyuIMEOnScreenKeyboardClass";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ResizeDirection {
+        Left,
+        Right,
+        Top,
+        Bottom,
+        TopLeft,
+        TopRight,
+        BottomLeft,
+        BottomRight,
+    }
 
     struct OskState {
         hwnd: HWND,
@@ -355,6 +385,14 @@ mod win {
         drag_offset_x: i32,
         drag_offset_y: i32,
         keys: Vec<KeyRect>,
+        width: i32,
+        height: i32,
+        wants_osk: bool,
+        focus_follow: bool,
+        last_focus: bool,
+        resizing: Option<ResizeDirection>,
+        resize_start: (i32, i32),
+        resize_start_rect: RECT,
     }
 
     impl OskState {
@@ -373,6 +411,19 @@ mod win {
                     KeyboardLayer::Qwerty,
                     false,
                 ),
+                width: DEFAULT_OSK_WIDTH,
+                height: DEFAULT_OSK_HEIGHT,
+                wants_osk: false,
+                focus_follow: true,
+                last_focus: false,
+                resizing: None,
+                resize_start: (0, 0),
+                resize_start_rect: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
             }
         }
 
@@ -465,6 +516,118 @@ mod win {
         }
     }
 
+    fn resize_dir(hwnd: HWND, px: i32, py: i32) -> Option<ResizeDirection> {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe { GetClientRect(hwnd, &mut rc) };
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        let left = px < RESIZE_MARGIN;
+        let right = px >= w - RESIZE_MARGIN;
+        let top = py < RESIZE_MARGIN;
+        let bottom = py >= h - RESIZE_MARGIN;
+        match (left, right, top, bottom) {
+            (true, false, true, false) => Some(ResizeDirection::TopLeft),
+            (false, true, true, false) => Some(ResizeDirection::TopRight),
+            (true, false, false, true) => Some(ResizeDirection::BottomLeft),
+            (false, true, false, true) => Some(ResizeDirection::BottomRight),
+            (true, false, false, false) => Some(ResizeDirection::Left),
+            (false, true, false, false) => Some(ResizeDirection::Right),
+            (false, false, true, false) => Some(ResizeDirection::Top),
+            (false, false, false, true) => Some(ResizeDirection::Bottom),
+            _ => None,
+        }
+    }
+
+    fn work_area(hwnd: HWND) -> RECT {
+        let mut work = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0) != 0 {
+                return work;
+            }
+        }
+        let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let mut wrc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            GetWindowRect(hwnd, &mut wrc);
+            let hmon = MonitorFromPoint(
+                POINT {
+                    x: wrc.left,
+                    y: wrc.top,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            );
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                return mi.rcWork;
+            }
+        }
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
+    }
+
+    fn set_cursor_for(dir: Option<ResizeDirection>) {
+        let cursor = match dir {
+            Some(ResizeDirection::Left) | Some(ResizeDirection::Right) => IDC_SIZEWE,
+            Some(ResizeDirection::Top) | Some(ResizeDirection::Bottom) => IDC_SIZENS,
+            Some(ResizeDirection::TopLeft) | Some(ResizeDirection::BottomRight) => IDC_SIZENWSE,
+            Some(ResizeDirection::TopRight) | Some(ResizeDirection::BottomLeft) => IDC_SIZENESW,
+            None => IDC_ARROW,
+        };
+        unsafe {
+            let h = LoadCursorW(null_mut(), cursor);
+            if !h.is_null() {
+                SetCursor(h);
+            }
+        }
+    }
+
+    fn apply_visibility() {
+        OSK_STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            let hwnd = st.hwnd;
+            if hwnd.is_null() {
+                return;
+            }
+            let should_show = st.wants_osk && (!st.focus_follow || st.last_focus);
+            unsafe {
+                if should_show {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    InvalidateRect(hwnd, null(), 0);
+                } else {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        });
+    }
+
     unsafe fn paint_osk(hwnd: HWND) {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
@@ -495,8 +658,11 @@ mod win {
         DeleteObject(header_brush);
 
         let font_name = wide("Microsoft YaHei UI");
+        let scale = ((w as f32 / DEFAULT_OSK_WIDTH as f32) * 0.6
+            + (h as f32 / DEFAULT_OSK_HEIGHT as f32) * 0.4)
+            .clamp(0.7, 1.7);
         let title_font = CreateFontW(
-            -14,
+            -(14.0 * scale) as i32,
             0,
             0,
             0,
@@ -512,7 +678,7 @@ mod win {
             font_name.as_ptr(),
         );
         let key_font = CreateFontW(
-            -16,
+            -(16.0 * scale) as i32,
             0,
             0,
             0,
@@ -536,7 +702,7 @@ mod win {
         let mut title_rc = RECT {
             left: OUTER_PAD + 2,
             top: 0,
-            right: w - 60,
+            right: w - (HEADER_BTN_W * 2 + KEY_GAP + OUTER_PAD + 12),
             bottom: HEADER_HEIGHT,
         };
         let title_w = wide("轻语屏幕键盘 · 拖动此处移动（不抢焦点）");
@@ -600,6 +766,21 @@ mod win {
             }
         });
 
+        // Subtle resize grip in the bottom-right corner.
+        let grip_brush = CreateSolidBrush(rgb(110, 120, 138));
+        for i in 0..3 {
+            let x = w - 20 + i * 6;
+            let y = h - 6;
+            let grip = RECT {
+                left: x,
+                top: y - i * 4,
+                right: x + 4,
+                bottom: y - i * 4 + 4,
+            };
+            FillRect(mem_dc, &grip, grip_brush);
+        }
+        DeleteObject(grip_brush);
+
         SelectObject(mem_dc, old_pen);
         SelectObject(mem_dc, old_font);
         DeleteObject(border_pen);
@@ -621,6 +802,39 @@ mod win {
     ) -> LRESULT {
         match msg {
             WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+            WM_NCHITTEST => {
+                let sx = ((lparam as i32) & 0xFFFF) as i16 as i32;
+                let sy = ((lparam as i32) >> 16) as i16 as i32;
+                let mut wrc: RECT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut wrc);
+                let px = sx - wrc.left;
+                let py = sy - wrc.top;
+                match resize_dir(hwnd, px, py) {
+                    Some(ResizeDirection::Left) => HTLEFT as LRESULT,
+                    Some(ResizeDirection::Right) => HTRIGHT as LRESULT,
+                    Some(ResizeDirection::Top) => HTTOP as LRESULT,
+                    Some(ResizeDirection::Bottom) => HTBOTTOM as LRESULT,
+                    Some(ResizeDirection::TopLeft) => HTTOPLEFT as LRESULT,
+                    Some(ResizeDirection::TopRight) => HTTOPRIGHT as LRESULT,
+                    Some(ResizeDirection::BottomLeft) => HTBOTTOMLEFT as LRESULT,
+                    Some(ResizeDirection::BottomRight) => HTBOTTOMRIGHT as LRESULT,
+                    None => HTCLIENT as LRESULT,
+                }
+            }
+            WM_SETCURSOR => {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                let mut wrc: RECT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut wrc);
+                let px = pt.x - wrc.left;
+                let py = pt.y - wrc.top;
+                let dir = OSK_STATE.with(|cell| {
+                    let st = cell.borrow();
+                    st.resizing.or_else(|| resize_dir(hwnd, px, py))
+                });
+                set_cursor_for(dir);
+                1
+            }
             WM_ERASEBKGND => 1,
             WM_PAINT => {
                 paint_osk(hwnd);
@@ -633,7 +847,18 @@ mod win {
 
                 OSK_STATE.with(|cell| {
                     let mut st = cell.borrow_mut();
-                    if let Some(idx) = hit_test(&st.keys, px, py) {
+                    if let Some(dir) = resize_dir(hwnd, px, py) {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut pt);
+                        let mut wrc: RECT = std::mem::zeroed();
+                        GetWindowRect(hwnd, &mut wrc);
+                        st.resizing = Some(dir);
+                        st.resize_start = (pt.x, pt.y);
+                        st.resize_start_rect = wrc;
+                        st.pressed_idx = None;
+                        st.dragging = false;
+                        SetCapture(hwnd);
+                    } else if let Some(idx) = hit_test(&st.keys, px, py) {
                         st.pressed_idx = Some(idx);
                         st.dragging = false;
                         need_repaint = true;
@@ -658,7 +883,7 @@ mod win {
             }
             WM_MOUSEMOVE => {
                 OSK_STATE.with(|cell| {
-                    let st = cell.borrow();
+                    let mut st = cell.borrow_mut();
                     if st.dragging {
                         let mut pt = POINT { x: 0, y: 0 };
                         GetCursorPos(&mut pt);
@@ -671,6 +896,76 @@ mod win {
                             0,
                             SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
                         );
+                    } else if let Some(dir) = st.resizing {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut pt);
+                        let dx = pt.x - st.resize_start.0;
+                        let dy = pt.y - st.resize_start.1;
+                        let s = st.resize_start_rect;
+                        let mut left = s.left;
+                        let mut top = s.top;
+                        let mut right = s.right;
+                        let mut bottom = s.bottom;
+                        match dir {
+                            ResizeDirection::Left => left += dx,
+                            ResizeDirection::Right => right += dx,
+                            ResizeDirection::Top => top += dy,
+                            ResizeDirection::Bottom => bottom += dy,
+                            ResizeDirection::TopLeft => {
+                                left += dx;
+                                top += dy;
+                            }
+                            ResizeDirection::TopRight => {
+                                right += dx;
+                                top += dy;
+                            }
+                            ResizeDirection::BottomLeft => {
+                                left += dx;
+                                bottom += dy;
+                            }
+                            ResizeDirection::BottomRight => {
+                                right += dx;
+                                bottom += dy;
+                            }
+                        }
+                        let work = work_area(hwnd);
+                        let max_w = work.right - work.left;
+                        let max_h = work.bottom - work.top;
+                        let w = (right - left).clamp(MIN_OSK_WIDTH, max_w);
+                        let h = (bottom - top).clamp(MIN_OSK_HEIGHT, max_h);
+                        match dir {
+                            ResizeDirection::Left
+                            | ResizeDirection::TopLeft
+                            | ResizeDirection::BottomLeft => left = right - w,
+                            ResizeDirection::Right
+                            | ResizeDirection::TopRight
+                            | ResizeDirection::BottomRight => right = left + w,
+                            _ => {}
+                        }
+                        match dir {
+                            ResizeDirection::Top
+                            | ResizeDirection::TopLeft
+                            | ResizeDirection::TopRight => top = bottom - h,
+                            ResizeDirection::Bottom
+                            | ResizeDirection::BottomLeft
+                            | ResizeDirection::BottomRight => bottom = top + h,
+                            _ => {}
+                        }
+                        let w = right - left;
+                        let h = bottom - top;
+                        st.width = w;
+                        st.height = h;
+                        st.rebuild_layout(w, h);
+                        SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            left,
+                            top,
+                            w,
+                            h,
+                            SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
+                        InvalidateRect(hwnd, null(), 0);
                     }
                 });
                 0
@@ -685,15 +980,19 @@ mod win {
                     if st.dragging {
                         st.dragging = false;
                     }
+                    if st.resizing.take().is_some() {
+                        // Resize finished: keep the user's new dimensions.
+                    }
                     if let Some(idx) = st.pressed_idx.take() {
                         need_repaint = true;
                         if let Some(k) = st.keys.get(idx) {
                             let action = k.spec.action;
                             let shift_now = st.shift;
+                            let (w, h) = (st.width, st.height);
                             match action {
                                 KeyAction::ToggleShift => {
                                     st.shift = !st.shift;
-                                    st.rebuild_layout(DEFAULT_OSK_WIDTH, DEFAULT_OSK_HEIGHT);
+                                    st.rebuild_layout(w, h);
                                 }
                                 KeyAction::ToggleSymbols => {
                                     st.layer = match st.layer {
@@ -701,19 +1000,22 @@ mod win {
                                         KeyboardLayer::Symbols => KeyboardLayer::Qwerty,
                                     };
                                     st.shift = false;
-                                    st.rebuild_layout(DEFAULT_OSK_WIDTH, DEFAULT_OSK_HEIGHT);
+                                    st.rebuild_layout(w, h);
                                 }
                                 KeyAction::Close => {
+                                    st.wants_osk = false;
                                     should_hide = true;
                                 }
                                 KeyAction::VirtualKey { respect_shift, .. } => {
                                     action_to_run = Some((action, shift_now && respect_shift));
                                     if respect_shift && st.shift {
                                         st.shift = false;
-                                        st.rebuild_layout(DEFAULT_OSK_WIDTH, DEFAULT_OSK_HEIGHT);
+                                        st.rebuild_layout(w, h);
                                     }
                                 }
-                                KeyAction::Unicode(_) | KeyAction::ToggleCnEn => {
+                                KeyAction::Unicode(_)
+                                | KeyAction::ToggleCnEn
+                                | KeyAction::Voice => {
                                     action_to_run = Some((action, false));
                                 }
                             }
@@ -733,9 +1035,8 @@ mod win {
                         KeyAction::VirtualKey { vk, .. } => send_vk(vk, with_shift),
                         KeyAction::Unicode(ch) => send_unicode(ch),
                         KeyAction::ToggleCnEn => send_vk(VK_SHIFT_CODE, false),
-                        KeyAction::ToggleShift
-                        | KeyAction::ToggleSymbols
-                        | KeyAction::Close => {}
+                        KeyAction::Voice => crate::voice::toggle(),
+                        KeyAction::ToggleShift | KeyAction::ToggleSymbols | KeyAction::Close => {}
                     }
                 }
                 0
@@ -745,6 +1046,7 @@ mod win {
                 OSK_STATE.with(|cell| {
                     let mut st = cell.borrow_mut();
                     st.dragging = false;
+                    st.resizing = None;
                     if st.pressed_idx.take().is_some() {
                         need_repaint = true;
                     }
@@ -787,6 +1089,7 @@ mod win {
                 };
                 RegisterClassW(&wc);
 
+                let (w, h) = (st.width, st.height);
                 let mut work: RECT = std::mem::zeroed();
                 let (x, y) = if SystemParametersInfoW(
                     SPI_GETWORKAREA,
@@ -796,8 +1099,8 @@ mod win {
                 ) != 0
                 {
                     let work_w = work.right - work.left;
-                    let x = work.left + ((work_w - DEFAULT_OSK_WIDTH) / 2).max(0);
-                    let y = (work.bottom - DEFAULT_OSK_HEIGHT - 16).max(work.top);
+                    let x = work.left + ((work_w - w) / 2).max(0);
+                    let y = (work.bottom - h - 16).max(work.top);
                     (x, y)
                 } else {
                     (200, 400)
@@ -810,15 +1113,15 @@ mod win {
                     WS_POPUP,
                     x,
                     y,
-                    DEFAULT_OSK_WIDTH,
-                    DEFAULT_OSK_HEIGHT,
+                    w,
+                    h,
                     null_mut(),
                     null_mut(),
                     hinst,
                     null(),
                 );
                 st.hwnd = hwnd;
-                st.rebuild_layout(DEFAULT_OSK_WIDTH, DEFAULT_OSK_HEIGHT);
+                st.rebuild_layout(w, h);
             }
         });
     }
@@ -837,34 +1140,16 @@ mod win {
     pub fn show() {
         ensure_created();
         OSK_STATE.with(|cell| {
-            let hwnd = cell.borrow().hwnd;
-            if !hwnd.is_null() {
-                unsafe {
-                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                    InvalidateRect(hwnd, null(), 0);
-                }
-            }
+            cell.borrow_mut().wants_osk = true;
         });
+        apply_visibility();
     }
 
     pub fn hide() {
         OSK_STATE.with(|cell| {
-            let hwnd = cell.borrow().hwnd;
-            if !hwnd.is_null() {
-                unsafe {
-                    ShowWindow(hwnd, SW_HIDE);
-                }
-            }
+            cell.borrow_mut().wants_osk = false;
         });
+        apply_visibility();
     }
 
     pub fn toggle() {
@@ -873,6 +1158,29 @@ mod win {
         } else {
             show();
         }
+    }
+
+    pub fn on_focus(focused: bool) {
+        OSK_STATE.with(|cell| {
+            cell.borrow_mut().last_focus = focused;
+        });
+        apply_visibility();
+    }
+
+    pub fn is_focus_follow() -> bool {
+        OSK_STATE.with(|cell| cell.borrow().focus_follow)
+    }
+
+    pub fn set_focus_follow(enabled: bool) {
+        OSK_STATE.with(|cell| {
+            cell.borrow_mut().focus_follow = enabled;
+        });
+        apply_visibility();
+    }
+
+    pub fn toggle_focus_follow() {
+        let enabled = is_focus_follow();
+        set_focus_follow(!enabled);
     }
 
     pub fn destroy() {
@@ -888,7 +1196,9 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{destroy, hide, is_visible, show, toggle};
+pub use win::{
+    destroy, is_focus_follow, is_visible, on_focus, show, toggle, toggle_focus_follow,
+};
 
 #[cfg(not(windows))]
 pub fn is_visible() -> bool {
@@ -903,6 +1213,20 @@ pub fn hide() {}
 
 #[cfg(not(windows))]
 pub fn toggle() {}
+
+#[cfg(not(windows))]
+pub fn on_focus(_focused: bool) {}
+
+#[cfg(not(windows))]
+pub fn is_focus_follow() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn set_focus_follow(_enabled: bool) {}
+
+#[cfg(not(windows))]
+pub fn toggle_focus_follow() {}
 
 #[cfg(not(windows))]
 pub fn destroy() {}

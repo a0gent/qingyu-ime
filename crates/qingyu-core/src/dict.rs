@@ -18,6 +18,9 @@ pub struct Dictionary {
     abbrev: HashMap<String, Vec<DictEntry>>,
     /// Single-syllable prefix (e.g. "zh", "j") -> top frequent single chars
     prefix_char: HashMap<String, Vec<DictEntry>>,
+    /// Multi-char phrase keyed by pinyin where only the LAST syllable is truncated
+    /// to a prefix (e.g. "yu ce xuan z" -> ["预测选择" (ze), "预测选址" (zhi)]).
+    suffix_prefix: HashMap<String, Vec<DictEntry>>,
     /// User-learned boost table: (pinyin_space_sep, word) -> extra boost count
     user_boost: HashMap<(String, String), u64>,
     max_word_len: usize,
@@ -70,6 +73,7 @@ impl Dictionary {
         let mut exact: HashMap<String, Vec<DictEntry>> = HashMap::new();
         let mut abbrev: HashMap<String, Vec<DictEntry>> = HashMap::new();
         let mut prefix_char: HashMap<String, Vec<DictEntry>> = HashMap::new();
+        let mut suffix_prefix: HashMap<String, Vec<DictEntry>> = HashMap::new();
         let mut max_word_len = 1usize;
         let mut total_freq = 0.0;
 
@@ -119,6 +123,29 @@ impl Dictionary {
                         });
                 }
             }
+
+            // Multi-char phrase: index every prefix of the LAST syllable so an
+            // incomplete trailing syllable (e.g. "yu ce xuan z") still matches
+            // the full word ("预测选择" = yu ce xuan ze).
+            if syl_count >= 2 {
+                let syllables: Vec<&str> = py.split(' ').collect();
+                if let Some((&last, head)) = syllables.split_last() {
+                    for plen in 1..last.len() {
+                        let mut key = head.join(" ");
+                        if !key.is_empty() {
+                            key.push(' ');
+                        }
+                        key.push_str(&last[..plen]);
+                        suffix_prefix
+                            .entry(key)
+                            .or_default()
+                            .push(DictEntry {
+                                word: word.to_string(),
+                                freq,
+                            });
+                    }
+                }
+            }
         }
 
         for list in exact.values_mut() {
@@ -132,11 +159,16 @@ impl Dictionary {
             list.sort_by(|a, b| b.freq.cmp(&a.freq));
             list.truncate(16);
         }
+        for list in suffix_prefix.values_mut() {
+            list.sort_by(|a, b| b.freq.cmp(&a.freq));
+            list.truncate(16);
+        }
 
         Self {
             exact,
             abbrev,
             prefix_char,
+            suffix_prefix,
             user_boost: HashMap::new(),
             max_word_len: max_word_len.min(8),
             log_total_freq: total_freq.max(1.0).ln(),
@@ -236,6 +268,20 @@ impl Dictionary {
             .unwrap_or_default()
     }
 
+    /// Look up multi-char phrases whose pinyin matches `py` except that the
+    /// last syllable may be only a prefix (e.g. "yu ce xuan z" -> "预测选择").
+    pub fn lookup_phrase_prefix(&self, py: &str, limit: usize) -> Vec<(String, u64)> {
+        self.suffix_prefix
+            .get(py)
+            .map(|list| {
+                list.iter()
+                    .take(limit)
+                    .map(|e| (e.word.clone(), e.freq))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Viterbi / DP decoder over a sequence of syllables to produce top-K full-sentence candidates.
     pub fn decode_sentence(&self, syllables: &[String], top_k: usize) -> Vec<(String, f64)> {
         let n = syllables.len();
@@ -256,11 +302,19 @@ impl Dictionary {
 
             for span in 1..=max_span {
                 let key = syllables[i..i + span].join(" ");
+                let covers_end = i + span == n;
                 let mut matches = self.lookup_exact(&key, if span == 1 { 6 } else { 4 });
 
-                // If last single syllable is partial (e.g. "jint" -> ["jin", "t"]), allow prefix chars
-                if matches.is_empty() && span == 1 && i + 1 == n {
+                // If the last single syllable is partial (e.g. "jint" -> ["jin", "t"]),
+                // allow single-char prefix matches.
+                if matches.is_empty() && span == 1 && covers_end {
                     matches = self.lookup_prefix_char(&key, 4);
+                }
+                // If a multi-syllable span ends at the last (possibly partial)
+                // syllable, allow phrase matches keyed by a truncated last
+                // syllable (e.g. "yu ce xuan z" -> "预测选择").
+                if matches.is_empty() && span >= 2 && covers_end {
+                    matches = self.lookup_phrase_prefix(&key, 6);
                 }
                 if matches.is_empty() {
                     continue;
@@ -358,5 +412,34 @@ mod tests {
         dict.record_commit("xian", "现");
         let cands = dict.lookup_exact("xian", 3);
         assert_eq!(cands[0].0, "现");
+    }
+
+    #[test]
+    fn test_phrase_prefix_matches_truncated_last_syllable() {
+        let entries = [
+            "yu ce xuan ze\t预测选择\t90000",
+            "yu ce xuan zhi\t预测选址\t80000",
+            "ze\t择\t300000",
+            "zhi\t址\t250000",
+            "yu\t预\t400000",
+            "ce\t测\t350000",
+            "xuan\t选\t400000",
+            "zai\t在\t500000",
+            "zhe\t这\t450000",
+        ];
+        let dict = Dictionary::from_lines(entries.into_iter().map(String::from));
+
+        let hits = dict.lookup_phrase_prefix("yu ce xuan z", 8);
+        assert!(hits.iter().any(|(w, _)| w == "预测选择"));
+        assert!(hits.iter().any(|(w, _)| w == "预测选址"));
+
+        // Full-syllable input still resolves exactly.
+        let full = dict.decode_sentence(&["yu".into(), "ce".into(), "xuan".into(), "ze".into()], 3);
+        assert!(full.iter().any(|(w, _)| w == "预测选择"));
+
+        // Truncated last syllable now surfaces the full phrase via Viterbi.
+        let partial = dict.decode_sentence(&["yu".into(), "ce".into(), "xuan".into(), "z".into()], 5);
+        let words: Vec<&str> = partial.iter().map(|(w, _)| w.as_str()).collect();
+        assert!(words.contains(&"预测选择"), "expected 预测选择 in {:?}", words);
     }
 }

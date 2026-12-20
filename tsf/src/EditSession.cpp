@@ -48,6 +48,55 @@ static void QueryCaretScreenRect(ITfContext* context, TfEditCookie ec, ITfRange*
     }
 }
 
+static std::wstring TakeLastWideChars(const std::wstring& s, size_t maxChars) {
+    if (s.size() <= maxChars) return s;
+    return s.substr(s.size() - maxChars);
+}
+
+// Reads up to ~80 characters immediately preceding the composition start (or the
+// current selection when not composing) and caches them as UTF-8 surrounding
+// context. Safely tolerates apps where ShiftStart/GetText fail or return nothing.
+static std::string ReadSurroundingContext(ITfContext* context, TfEditCookie ec, ITfComposition* comp) {
+    if (!context) return {};
+    ITfRange* anchor = nullptr;
+
+    if (comp) {
+        if (SUCCEEDED(comp->GetRange(&anchor)) && anchor) {
+            // anchor is the composition range; we want text before its start.
+        } else {
+            return {};
+        }
+    } else {
+        TF_SELECTION sel = {};
+        ULONG fetched = 0;
+        if (SUCCEEDED(context->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) &&
+            fetched > 0 && sel.range) {
+            anchor = sel.range;
+            anchor->AddRef();
+        } else {
+            return {};
+        }
+    }
+
+    std::string result;
+    ITfRange* range = nullptr;
+    if (SUCCEEDED(anchor->Clone(&range)) && range) {
+        range->Collapse(ec, TF_ANCHOR_START);
+        LONG shifted = 0;
+        range->ShiftStart(ec, -80, &shifted, nullptr);  // best effort; ignore failure
+
+        WCHAR buf[160] = {};
+        ULONG fetched = 0;
+        if (SUCCEEDED(range->GetText(ec, 0, buf, 159, &fetched)) && fetched > 0) {
+            std::wstring wide(buf, fetched);
+            result = WideToUtf8(TakeLastWideChars(wide, 80));
+        }
+        range->Release();
+    }
+    anchor->Release();
+    return result;
+}
+
 UpdateCompositionEditSession::UpdateCompositionEditSession(
     QingyuTextService* service, ITfContext* context,
     std::wstring preedit, bool commit, std::wstring commitText)
@@ -82,6 +131,9 @@ STDMETHODIMP UpdateCompositionEditSession::DoEditSession(TfEditCookie ec) {
     }
 
     if (!comp) return S_OK;
+
+    // Refresh surrounding context from the text before the composition start.
+    m_service->SetSurroundingContext(ReadSurroundingContext(m_context, ec, comp));
 
     ITfRange* range = nullptr;
     if (SUCCEEDED(comp->GetRange(&range)) && range) {
@@ -135,6 +187,9 @@ InsertTextEditSession::InsertTextEditSession(QingyuTextService* service, ITfCont
     : EditSessionBase(service, context), m_text(std::move(text)) {}
 
 STDMETHODIMP InsertTextEditSession::DoEditSession(TfEditCookie ec) {
+    // Refresh surrounding context from the text before the current selection.
+    m_service->SetSurroundingContext(ReadSurroundingContext(m_context, ec, nullptr));
+
     ITfInsertAtSelection* insertAtSel = nullptr;
     if (SUCCEEDED(m_context->QueryInterface(IID_ITfInsertAtSelection, (void**)&insertAtSel)) && insertAtSel) {
         ITfRange* range = nullptr;
@@ -150,5 +205,23 @@ STDMETHODIMP InsertTextEditSession::DoEditSession(TfEditCookie ec) {
         }
         insertAtSel->Release();
     }
+    return S_OK;
+}
+
+FocusUpdateEditSession::FocusUpdateEditSession(QingyuTextService* service, ITfContext* context, bool focused)
+    : EditSessionBase(service, context), m_focused(focused) {}
+
+STDMETHODIMP FocusUpdateEditSession::DoEditSession(TfEditCookie ec) {
+    // Refresh caret rect and surrounding context, then notify the daemon.
+    TF_SELECTION sel = {};
+    ULONG fetched = 0;
+    if (SUCCEEDED(m_context->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) &&
+        fetched > 0 && sel.range) {
+        QueryCaretScreenRect(m_context, ec, sel.range, m_service);
+        sel.range->Release();
+    }
+
+    m_service->SetSurroundingContext(ReadSurroundingContext(m_context, ec, nullptr));
+    m_service->NotifyFocusState(m_focused, m_service->CaretRect());
     return S_OK;
 }

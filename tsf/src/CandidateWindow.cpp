@@ -113,6 +113,12 @@ void CandidateWindow::ShowGhostOnly(const std::wstring& ghostText, const RECT& c
     InvalidateRect(m_hwnd, nullptr, TRUE);
 }
 
+void CandidateWindow::Reposition(const RECT& caretRect) {
+    if (!m_hwnd || !IsWindowVisible(m_hwnd)) return;
+    m_lastCaret = caretRect;
+    ResizeAndPosition(caretRect);
+}
+
 void CandidateWindow::Hide() {
     StopAsyncPollTimer();
     if (m_hwnd) {
@@ -120,7 +126,44 @@ void CandidateWindow::Hide() {
     }
 }
 
-void CandidateWindow::ResizeAndPosition(const RECT& caretRect) {
+RECT CandidateWindow::NormalizeCaretRect(const RECT& caretRect) {
+    RECT rc = caretRect;
+
+    // Some apps (Electron/Chromium/QQ) return zero-height or degenerate carets.
+    if (rc.bottom <= rc.top) {
+        rc.bottom = rc.top + 24;
+    }
+    if (rc.right <= rc.left) {
+        rc.right = rc.left + 2;
+    }
+
+    // A completely zero rect would make the popup jump to (0,0). Fall back to
+    // the GUI thread's caret rect or, failing that, the mouse cursor.
+    if (rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0) {
+        GUITHREADINFO gti = {};
+        gti.cbSize = sizeof(gti);
+        if (GetGUIThreadInfo(0, &gti) && (gti.rcCaret.right > 0 || gti.rcCaret.bottom > 0)) {
+            rc = gti.rcCaret;
+            if (rc.bottom <= rc.top) rc.bottom = rc.top + 24;
+            if (rc.right <= rc.left) rc.right = rc.left + 2;
+        } else {
+            POINT pt = {};
+            if (GetCursorPos(&pt)) {
+                rc.left = pt.x;
+                rc.top = pt.y;
+                rc.right = pt.x + 2;
+                rc.bottom = pt.y + 24;
+            } else {
+                rc = {100, 100, 102, 124};
+            }
+        }
+    }
+    return rc;
+}
+
+void CandidateWindow::ResizeAndPosition(const RECT& caretRectIn) {
+    RECT caret = NormalizeCaretRect(caretRectIn);
+
     HDC hdc = GetDC(m_hwnd);
     HFONT oldFont = (HFONT)SelectObject(hdc, m_font);
 
@@ -151,22 +194,24 @@ void CandidateWindow::ResizeAndPosition(const RECT& caretRect) {
     SelectObject(hdc, oldFont);
     ReleaseDC(m_hwnd, hdc);
 
-    int x = caretRect.left;
-    int y = caretRect.bottom + 4;
-    if (m_ghostOnly) {
-        x = caretRect.right + 6;
-        y = caretRect.top - 2;
-    }
+    // Strict line-avoidance placement for BOTH the candidate box and the
+    // Tab ghost popup: default strictly below the caret line, flip strictly
+    // above when there is no room below. This never covers the typed text.
+    int x = caret.left;
+    int y = caret.bottom + 8;
 
-    // Clamp to nearest monitor work area
     POINT pt = {x, y};
     HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = {sizeof(mi)};
     if (GetMonitorInfoW(hMon, &mi)) {
+        if (y + height > mi.rcWork.bottom) {
+            y = caret.top - height - 8;
+        }
+        if (y < mi.rcWork.top) {
+            y = mi.rcWork.bottom - height - 8;
+        }
         if (x + width > mi.rcWork.right) x = mi.rcWork.right - width - 8;
-        if (y + height > mi.rcWork.bottom) y = caretRect.top - height - 4;
         if (x < mi.rcWork.left) x = mi.rcWork.left + 8;
-        if (y < mi.rcWork.top) y = mi.rcWork.top + 8;
     }
 
     SetWindowPos(m_hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);

@@ -1,7 +1,9 @@
 mod llm_manager;
 mod osk;
 mod playground;
+mod touchbar;
 mod tray;
+mod voice;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -241,6 +243,19 @@ fn handle_request(
                 seq: commit_seq,
             }
         }
+        DaemonRequest::FocusState {
+            focused,
+            caret_left,
+            caret_top,
+            caret_right,
+            caret_bottom,
+        } => {
+            crate::tray::notify_focus_state(
+                focused,
+                (caret_left, caret_top, caret_right, caret_bottom),
+            );
+            DaemonResponse::Ok
+        }
         DaemonRequest::ClearContext => {
             latest_input.fetch_add(1, Ordering::Relaxed);
             state.engine.lock().unwrap().clear_context();
@@ -421,7 +436,7 @@ fn main() {
 
     let base_dir = resolve_base_dir();
     let dict = load_dictionary(&base_dir);
-    let manager = LlmManager::new(base_dir, DEFAULT_LLM_PORT);
+    let manager = LlmManager::new(base_dir.clone(), DEFAULT_LLM_PORT);
     let ai_enabled = manager.enabled_flag();
     let llm: SharedLlm = Arc::new(Mutex::new(manager));
 
@@ -461,6 +476,19 @@ fn main() {
         std::thread::spawn(move || {
             run_named_pipe_server(st_pipe, run_pipe);
         });
+    }
+
+    // Voice input: recognize speech and feed it back into the IME context.
+    {
+        let engine_state = state.clone();
+        voice::init(
+            base_dir,
+            std::sync::Arc::new(move |text: String| {
+                if let Ok(mut engine) = engine_state.engine.lock() {
+                    engine.append_context(&text);
+                }
+            }),
+        );
     }
 
     // Run Win32 System Tray loop on main thread

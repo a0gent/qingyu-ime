@@ -53,3 +53,12 @@ public:
 private:
     std::wstring m_text;
 };
+
+class FocusUpdateEditSession : public EditSessionBase {
+public:
+    FocusUpdateEditSession(QingyuTextService* service, ITfContext* context, bool focused);
+    STDMETHODIMP DoEditSession(TfEditCookie ec) override;
+
+private:
+    bool m_focused;
+};
