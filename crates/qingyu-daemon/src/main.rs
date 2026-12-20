@@ -1,4 +1,5 @@
 mod llm_manager;
+mod osk;
 mod playground;
 mod tray;
 
@@ -413,6 +414,11 @@ fn run_named_pipe_server(_state: Arc<SharedState>, running: Arc<AtomicBool>) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let show_osk = args.iter().any(|a| a == "--osk");
+    if show_osk && tray::notify_existing_show_osk() {
+        return;
+    }
+
     let base_dir = resolve_base_dir();
     let dict = load_dictionary(&base_dir);
     let manager = LlmManager::new(base_dir, DEFAULT_LLM_PORT);
@@ -458,5 +464,5 @@ fn main() {
     }
 
     // Run Win32 System Tray loop on main thread
-    tray::run_tray_loop(llm, running);
+    tray::run_tray_loop(llm, running, show_osk);
 }

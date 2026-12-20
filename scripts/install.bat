@@ -52,6 +52,7 @@ start "" /d "%DIR%" "%DIR%\qingyu-daemon.exe"
 echo.
 echo [QingyuIME] Installation complete.
 echo   Press Win + Space to choose QingyuIME.
+echo   Left-click the tray icon (or run open-keyboard.bat) to toggle the on-screen keyboard.
 echo   Right-click the tray icon to change model, device, or idle timeout.
 echo   Press Tab to accept a continuation.
 pause

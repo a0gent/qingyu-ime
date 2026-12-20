@@ -55,6 +55,7 @@ jobs:
           Copy-Item scripts/install.bat dist/stage/
           Copy-Item scripts/uninstall.bat dist/stage/
           Copy-Item scripts/run-playground.bat dist/stage/
+          Copy-Item scripts/open-keyboard.bat dist/stage/
           Copy-Item README.md dist/stage/
           Compress-Archive -Path dist/stage/* -DestinationPath dist/QingyuIME-win-x64-lite.zip -Force
 
@@ -84,8 +85,10 @@ jobs:
             dist/QingyuIME-win-x64-full.zip
             dist/QingyuIME-win-x64-lite.zip
           body: |
-            ### 轻语输入法 QingyuIME Windows x64 首版测试包
+            ### 轻语输入法 QingyuIME Windows x64 测试包
+            - **新增原生屏幕键盘（触屏 / 鼠标可用）**：`WS_EX_NOACTIVATE` 不抢输入焦点，支持拖动、全拼 QWERTY、候选选字（1-5 / 上下页）、`Tab 续写`、中英切换与中英文符号层；**左键点击系统托盘图标**、右键托盘菜单或双击 `open-keyboard.bat` 即可呼出/收起。
+            - **修复 v0.1.0 安装与异步 AI 问题**：修复管理员提权注册与非提权后台启动、跨进程 Named Pipe 权限、以及快速连打时的异步 AI 重排与续写。
             - **`QingyuIME-win-x64-full.zip`（推荐）**：开箱即用全家桶，内置原生 TSF DLL + 后台引擎 + 7.3 万词库 + `llama.cpp` (CPU/Vulkan) + **双档模型**（`LFM2-350M-Q4_0` 轻快档 + `Qwen3-0.6B-Q4_K_M` 主力聪明档）。
             - **`QingyuIME-win-x64-lite.zip`**：不含模型文件，可自行往 `models/` 目录放 `.gguf`。
 
-            解压后双击 `install.bat` 安装注册（或先双击 `run-playground.bat` 体验双模型对比）。
+            解压后双击 `install.bat` 安装注册（左键托盘图标或双击 `open-keyboard.bat` 打开屏幕键盘；也可双击 `run-playground.bat` 体验双模型对比）。
