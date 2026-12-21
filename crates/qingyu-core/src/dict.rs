@@ -9,13 +9,20 @@ pub struct DictEntry {
     pub freq: u64,
 }
 
+#[derive(Debug, Clone)]
+struct AbbrevEntry {
+    word: String,
+    pinyin: String,
+    freq: u64,
+}
+
 /// Fast in-memory Chinese Full Pinyin dictionary with exact, abbreviation, prefix,
 /// Viterbi sentence decoding, and online user-frequency learning.
 pub struct Dictionary {
     /// Exact space-separated pinyin -> sorted entries (desc freq)
     exact: HashMap<String, Vec<DictEntry>>,
-    /// Initial-letter key (e.g. "n h") -> top frequent multi-char entries
-    abbrev: HashMap<String, Vec<DictEntry>>,
+    /// Initial-letter key (e.g. "n h") -> top frequent multi-char entries (with full pinyin for prefix filtering)
+    abbrev: HashMap<String, Vec<AbbrevEntry>>,
     /// Single-syllable prefix (e.g. "zh", "j") -> top frequent single chars
     prefix_char: HashMap<String, Vec<DictEntry>>,
     /// Multi-char phrase keyed by pinyin where only the LAST syllable is truncated
@@ -71,7 +78,7 @@ impl Dictionary {
 
     pub fn from_lines<I: IntoIterator<Item = String>>(lines: I) -> Self {
         let mut exact: HashMap<String, Vec<DictEntry>> = HashMap::new();
-        let mut abbrev: HashMap<String, Vec<DictEntry>> = HashMap::new();
+        let mut abbrev: HashMap<String, Vec<AbbrevEntry>> = HashMap::new();
         let mut prefix_char: HashMap<String, Vec<DictEntry>> = HashMap::new();
         let mut suffix_prefix: HashMap<String, Vec<DictEntry>> = HashMap::new();
         let mut max_word_len = 1usize;
@@ -107,8 +114,9 @@ impl Dictionary {
                     .map(|c| c.to_string())
                     .collect::<Vec<_>>()
                     .join(" ");
-                abbrev.entry(abbr).or_default().push(DictEntry {
+                abbrev.entry(abbr).or_default().push(AbbrevEntry {
                     word: word.to_string(),
+                    pinyin: py.to_string(),
                     freq,
                 });
             } else if syl_count == 1 && freq >= 200 {
@@ -153,7 +161,7 @@ impl Dictionary {
         }
         for list in abbrev.values_mut() {
             list.sort_by(|a, b| b.freq.cmp(&a.freq));
-            list.truncate(16);
+            list.truncate(48);
         }
         for list in prefix_char.values_mut() {
             list.sort_by(|a, b| b.freq.cmp(&a.freq));
@@ -251,6 +259,15 @@ impl Dictionary {
             return Vec::new();
         };
         list.iter()
+            .filter(|e| {
+                let mut e_syls = e.pinyin.split(' ');
+                syllables.iter().all(|s| {
+                    e_syls
+                        .next()
+                        .map(|es| es.starts_with(s.as_str()))
+                        .unwrap_or(false)
+                })
+            })
             .take(limit)
             .map(|e| (e.word.clone(), e.freq))
             .collect()
@@ -301,20 +318,34 @@ impl Dictionary {
             let mut found_any = false;
 
             for span in 1..=max_span {
-                let key = syllables[i..i + span].join(" ");
-                let covers_end = i + span == n;
+                let span_syls = &syllables[i..i + span];
+                let key = span_syls.join(" ");
                 let mut matches = self.lookup_exact(&key, if span == 1 { 6 } else { 4 });
+                let mut penalty = 0.0f64;
 
-                // If the last single syllable is partial (e.g. "jint" -> ["jin", "t"]),
-                // allow single-char prefix matches.
-                if matches.is_empty() && span == 1 && covers_end {
+                // Allow single-char prefix matches for any incomplete syllable
+                // (including mid-sentence abbreviations like "zen m dou s"),
+                // with a penalty so multi-char phrase matches take precedence.
+                if matches.is_empty() && span == 1 && !crate::pinyin::is_valid_syllable(&key) {
                     matches = self.lookup_prefix_char(&key, 4);
+                    penalty = -4.0;
                 }
-                // If a multi-syllable span ends at the last (possibly partial)
-                // syllable, allow phrase matches keyed by a truncated last
-                // syllable (e.g. "yu ce xuan z" -> "预测选择").
-                if matches.is_empty() && span >= 2 && covers_end {
-                    matches = self.lookup_phrase_prefix(&key, 6);
+                // Allow multi-syllable prefix/mixed-abbreviation matches anywhere
+                // in the sentence (e.g. "zen m" -> "怎么", "dou s" -> "都是",
+                // "bu tai xi" -> "不太行", "yu ce xuan z" -> "预测选择").
+                if matches.is_empty() && span >= 2 {
+                    let has_partial = span_syls
+                        .iter()
+                        .any(|s| !crate::pinyin::is_valid_syllable(s));
+                    let covers_end = i + span == n;
+                    if has_partial || covers_end {
+                        matches = self.lookup_phrase_prefix(&key, 6);
+                        penalty = -0.5;
+                        if matches.is_empty() && has_partial {
+                            matches = self.lookup_abbrev(span_syls, 6);
+                            penalty = -1.0;
+                        }
+                    }
                 }
                 if matches.is_empty() {
                     continue;
@@ -325,7 +356,8 @@ impl Dictionary {
                 for (prev_text, prev_score) in &prev_states {
                     for (word, freq) in &matches {
                         // Compare word probabilities, since summing raw log counts rewards extra splits.
-                        let score = prev_score + (*freq as f64 + 1.0).ln() - self.log_total_freq;
+                        let score =
+                            prev_score + (*freq as f64 + 1.0).ln() - self.log_total_freq + penalty;
                         let mut text = String::with_capacity(prev_text.len() + word.len());
                         text.push_str(prev_text);
                         text.push_str(word);
@@ -441,5 +473,34 @@ mod tests {
         let partial = dict.decode_sentence(&["yu".into(), "ce".into(), "xuan".into(), "z".into()], 5);
         let words: Vec<&str> = partial.iter().map(|(w, _)| w.as_str()).collect();
         assert!(words.contains(&"预测选择"), "expected 预测选择 in {:?}", words);
+    }
+
+    #[test]
+    fn test_mid_sentence_abbreviation_decodes_without_raw_letters() {
+        let entries = [
+            "zen me\t怎么\t500000",
+            "dou shi\t都是\t450000",
+            "zen\t怎\t200000",
+            "me\t么\t300000",
+            "dou\t都\t400000",
+            "shi\t是\t600000",
+            "bu tai xing\t不太行\t120000",
+            "bu tai\t不太\t180000",
+            "xi\t洗\t90000",
+        ];
+        let dict = Dictionary::from_lines(entries.into_iter().map(String::from));
+
+        let syls = segment_pinyin("zenmdous");
+        assert_eq!(syls, vec!["zen", "m", "dou", "s"]);
+        let cands = dict.decode_sentence(&syls, 5);
+        assert_eq!(cands[0].0, "怎么都是", "got {:?}", cands);
+
+        let partial_btx = segment_pinyin("butaixi");
+        let btx_cands = dict.decode_sentence(&partial_btx, 5);
+        assert!(
+            btx_cands.iter().any(|(w, _)| w == "不太行"),
+            "expected 不太行 in {:?}",
+            btx_cands
+        );
     }
 }

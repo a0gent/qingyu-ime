@@ -120,8 +120,12 @@ impl ImeEngine {
             }
         }
 
-        // 3. Initial-letter abbreviation matches (e.g. "nh" -> "你好", "zgm" -> "中国梦")
-        if primary.len() >= 2 && primary.iter().all(|s| s.len() <= 2) {
+        // 3. Prefix-filtered abbreviation matches (e.g. "nh" -> "你好", "zen m" -> "怎么")
+        if primary.len() >= 2
+            && primary
+                .iter()
+                .any(|s| !crate::pinyin::is_valid_syllable(s) || s.len() <= 2)
+        {
             for (word, _) in self.dict.lookup_abbrev(primary, 8) {
                 push_unique(word, String::new());
             }

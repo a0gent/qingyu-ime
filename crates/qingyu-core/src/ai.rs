@@ -131,44 +131,63 @@ impl LlmClient {
         }
         let started = Instant::now();
         // Widen the pool so prefix-matched / lower-ranked Viterbi candidates can
-        // still be rescued by the LLM using context.
-        let candidates: Vec<_> = fast_candidates
+        // still be rescued by the LLM using context. Prefer multi-char candidates
+        // when typing multi-syllable phrases so single chars don't crowd the pool.
+        let mut candidates: Vec<&str> = fast_candidates
             .iter()
-            .filter(|text| text.chars().all(is_cjk))
+            .map(String::as_str)
+            .filter(|text| {
+                text.chars().all(is_cjk)
+                    && (syllables.len() < 2 || text.chars().count() >= 2)
+            })
             .take(8)
             .collect();
-        if candidates.is_empty() {
+        if candidates.len() < 2 {
+            candidates = fast_candidates
+                .iter()
+                .map(String::as_str)
+                .filter(|text| text.chars().all(is_cjk))
+                .take(8)
+                .collect();
+        }
+        if candidates.len() < 2 {
             return None;
         }
-        let options = candidates
-            .iter()
-            .enumerate()
-            .map(|(i, text)| format!("{}. {}", i + 1, text))
-            .collect::<Vec<_>>()
-            .join("\n");
 
+        let options = candidates.join("、");
         let context_tail = tail_chars(context, 80);
         let prompt = if has_context {
             format!(
-                "你是中文输入法助手。根据上文语境，从候选中选出最自然、最连贯的一项，只回答候选编号。\n上文：{}\n拼音：{}\n{}",
+                "你是中文输入法助手。根据上文语境和拼音，从候选中选出最自然、最通顺的一个词语，只输出该词语本身。\n上文：{}\n拼音：{}\n候选：{}\n最合适的词语：",
                 context_tail,
                 syllables.join(" "),
                 options
             )
         } else {
             format!(
-                "你是中文输入法助手。根据拼音从候选中选出最自然的一项，只回答候选编号。\n拼音：{}\n{}",
+                "你是中文输入法助手。根据拼音从候选中选出最常用、最自然的一个中文词语，只输出该词语本身。\n拼音：{}\n候选：{}\n最合适的词语：",
                 syllables.join(" "),
                 options
             )
         };
-        let grammar = format!("root ::= [{}]", &"12345678"[..candidates.len()]);
-        let output = self.chat(&prompt, 4, Some(&grammar))?;
-        let index = output.trim().parse::<usize>().ok()?.checked_sub(1)?;
-        let cleaned = candidates.get(index)?.to_string();
+        // Constrain generation directly to the exact candidate strings via GBNF
+        // so the language model scores the Chinese words themselves instead of
+        // arbitrary option numbers (which tiny 0.6B models frequently mis-index).
+        let grammar = build_choice_grammar(&candidates);
+        let max_chars = candidates
+            .iter()
+            .map(|c| c.chars().count())
+            .max()
+            .unwrap_or(4);
+        let max_tokens = (max_chars * 3 + 4).min(48);
+        let output = self.chat(&prompt, max_tokens, Some(&grammar))?;
+        let cleaned = output.trim();
+        if !candidates.contains(&cleaned) {
+            return None;
+        }
 
         Some(AiRerankResult {
-            text: cleaned,
+            text: cleaned.to_string(),
             latency_ms: started.elapsed().as_millis() as u64,
         })
     }
@@ -216,6 +235,17 @@ pub fn tail_chars(s: &str, max_chars: usize) -> &str {
 
 pub fn is_cjk(c: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+fn build_choice_grammar(candidates: &[&str]) -> String {
+    let alts: Vec<String> = candidates
+        .iter()
+        .map(|cand| {
+            let escaped = cand.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{}\"", escaped)
+        })
+        .collect();
+    format!("root ::= {}", alts.join(" | "))
 }
 
 pub fn sanitize_cjk_output(raw: &str) -> String {
@@ -321,5 +351,11 @@ mod tests {
     fn test_ghost_length_is_capped() {
         let long = "一二三四五六七八九十一二三四五六七八九十";
         assert!(ghost_continuation(long, "").chars().count() <= 14);
+    }
+
+    #[test]
+    fn test_build_choice_grammar_constrains_exact_candidates() {
+        let g = build_choice_grammar(&["不太性", "不太行", "不太星"]);
+        assert_eq!(g, r#"root ::= "不太性" | "不太行" | "不太星""#);
     }
 }

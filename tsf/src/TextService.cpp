@@ -208,8 +208,94 @@ static bool IsModifierPressed() {
     return (GetKeyState(VK_CONTROL) & 0x8000) != 0 || (GetKeyState(VK_MENU) & 0x8000) != 0;
 }
 
+static bool IsShiftPressed() {
+    return (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+}
+
+static bool IsCtrlPunctToggle(WPARAM wParam) {
+    bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    bool shift = IsShiftPressed();
+    return ctrl && !alt && !shift && wParam == VK_OEM_PERIOD;
+}
+
+bool QingyuTextService::TryMapChinesePunctuation(WPARAM wParam, bool shift, bool toggleQuotes, std::wstring& out) {
+    if (!m_chineseMode || !m_chinesePunct) return false;
+    switch (wParam) {
+    case VK_OEM_COMMA:
+        out = shift ? L"\u300A" : L"\uFF0C"; // 《 or ，
+        return true;
+    case VK_OEM_PERIOD:
+        out = shift ? L"\u300B" : L"\u3002"; // 》 or 。
+        return true;
+    case VK_OEM_2: // / or ?
+        if (!shift) return false;            // keep '/' for paths/URLs
+        out = L"\uFF1F";                     // ？
+        return true;
+    case VK_OEM_1: // ; or :
+        out = shift ? L"\uFF1A" : L"\uFF1B"; // ： or ；
+        return true;
+    case VK_OEM_7: // ' or "
+        if (shift) {
+            out = m_openDoubleQuote ? L"\u201C" : L"\u201D"; // “ or ”
+            if (toggleQuotes) m_openDoubleQuote = !m_openDoubleQuote;
+        } else {
+            out = m_openSingleQuote ? L"\u2018" : L"\u2019"; // ‘ or ’
+            if (toggleQuotes) m_openSingleQuote = !m_openSingleQuote;
+        }
+        return true;
+    case VK_OEM_4: // [ or {
+        out = shift ? L"\uFF5B" : L"\u3010"; // ｛ or 【
+        return true;
+    case VK_OEM_6: // ] or }
+        out = shift ? L"\uFF5D" : L"\u3011"; // ｝ or 】
+        return true;
+    case VK_OEM_5: // \ or |
+        if (shift) return false;
+        out = L"\u3001";                     // 、
+        return true;
+    case VK_OEM_3: // ` or ~
+        out = shift ? L"\uFF5E" : L"\u00B7"; // ～ or ·
+        return true;
+    case VK_OEM_MINUS: // - or _
+        if (!shift) return false;
+        out = L"\u2014\u2014";               // ——
+        return true;
+    case '1':
+        if (!shift) return false;
+        out = L"\uFF01";                     // ！
+        return true;
+    case '4':
+        if (!shift) return false;
+        out = L"\uFFE5";                     // ￥
+        return true;
+    case '6':
+        if (!shift) return false;
+        out = L"\u2026\u2026";               // ……
+        return true;
+    case '9':
+        if (!shift) return false;
+        out = L"\uFF08";                     // （
+        return true;
+    case '0':
+        if (!shift) return false;
+        out = L"\uFF09";                     // ）
+        return true;
+    default:
+        return false;
+    }
+}
+
 STDMETHODIMP QingyuTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM, BOOL* pfEaten) {
     *pfEaten = FALSE;
+
+    // Ctrl + . toggles Chinese/English punctuation while in Chinese mode
+    if (m_chineseMode && IsCtrlPunctToggle(wParam)) {
+        m_shiftDownAlone = false;
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+
     if (IsModifierPressed()) return S_OK;
 
     if (wParam == VK_SHIFT) {
@@ -220,32 +306,49 @@ STDMETHODIMP QingyuTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM
 
     if (!m_chineseMode) return S_OK;
 
+    const bool shift = IsShiftPressed();
+
     // Tab accepts active ghost text when not composing
     if (!IsComposing() && !m_ghostText.empty() && wParam == VK_TAB) {
         *pfEaten = TRUE;
         return S_OK;
     }
 
-    // Letters A-Z start or continue composition
-    if (wParam >= 'A' && wParam <= 'Z') {
+    // Letters A-Z start or continue composition (only without Shift, or with Shift when composing)
+    if (wParam >= 'A' && wParam <= 'Z' && (!shift || IsComposing())) {
         *pfEaten = TRUE;
         return S_OK;
     }
 
     if (IsComposing()) {
         if (wParam == VK_BACK || wParam == VK_SPACE || wParam == VK_RETURN || wParam == VK_ESCAPE ||
-            wParam == VK_OEM_7 || wParam == VK_OEM_MINUS || wParam == VK_OEM_PLUS ||
-            wParam == VK_OEM_COMMA || wParam == VK_OEM_PERIOD ||
-            (wParam >= '1' && wParam <= '5')) {
+            (!shift && (wParam == VK_OEM_7 || wParam == VK_OEM_MINUS || wParam == VK_OEM_PLUS ||
+                        wParam == VK_OEM_COMMA || wParam == VK_OEM_PERIOD ||
+                        (wParam >= '1' && wParam <= '5')))) {
             *pfEaten = TRUE;
+            return S_OK;
         }
+    }
+
+    std::wstring punct;
+    if (TryMapChinesePunctuation(wParam, shift, false, punct)) {
+        *pfEaten = TRUE;
     }
     return S_OK;
 }
 
 STDMETHODIMP QingyuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOOL* pfEaten) {
     *pfEaten = FALSE;
+
+    if (m_chineseMode && IsCtrlPunctToggle(wParam)) {
+        m_chinesePunct = !m_chinesePunct;
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+
     if (IsModifierPressed() || !m_chineseMode) return S_OK;
+
+    const bool shift = IsShiftPressed();
 
     // Accept ghost text on Tab
     if (!IsComposing() && !m_ghostText.empty() && wParam == VK_TAB) {
@@ -260,7 +363,7 @@ STDMETHODIMP QingyuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         m_candWnd.Hide();
     }
 
-    if (wParam >= 'A' && wParam <= 'Z') {
+    if (wParam >= 'A' && wParam <= 'Z' && (!shift || IsComposing())) {
         *pfEaten = TRUE;
         char ch = (char)('a' + (wParam - 'A'));
         m_pinyin.push_back(ch);
@@ -269,10 +372,17 @@ STDMETHODIMP QingyuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         return S_OK;
     }
 
-    if (!IsComposing()) return S_OK;
+    if (!IsComposing()) {
+        std::wstring punct;
+        if (TryMapChinesePunctuation(wParam, shift, true, punct)) {
+            *pfEaten = TRUE;
+            InsertDirectText(pic, punct);
+        }
+        return S_OK;
+    }
 
     *pfEaten = TRUE;
-    if (wParam == VK_OEM_7) {
+    if (!shift && wParam == VK_OEM_7) {
         m_pinyin.push_back('\'');
         m_page = 0;
         QueryAndRefresh(pic);
@@ -288,20 +398,25 @@ STDMETHODIMP QingyuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         CancelComposition(pic);
     } else if (wParam == VK_SPACE) {
         CommitCandidate(pic, 0);
-    } else if (wParam >= '1' && wParam <= '5') {
+    } else if (!shift && wParam >= '1' && wParam <= '5') {
         CommitCandidate(pic, (size_t)(wParam - '1'));
     } else if (wParam == VK_RETURN) {
         CommitRaw(pic);
-    } else if (wParam == VK_OEM_MINUS || wParam == VK_OEM_COMMA) {
+    } else if (!shift && (wParam == VK_OEM_MINUS || wParam == VK_OEM_COMMA)) {
         if (m_page > 0) {
             m_page--;
             QueryAndRefresh(pic);
         }
-    } else if (wParam == VK_OEM_PLUS || wParam == VK_OEM_PERIOD) {
+    } else if (!shift && (wParam == VK_OEM_PLUS || wParam == VK_OEM_PERIOD)) {
         m_page++;
         QueryAndRefresh(pic);
     } else {
-        *pfEaten = FALSE;
+        std::wstring punct;
+        if (TryMapChinesePunctuation(wParam, shift, true, punct)) {
+            CommitCandidateWithSuffix(pic, 0, punct);
+        } else {
+            *pfEaten = FALSE;
+        }
     }
     return S_OK;
 }
@@ -355,6 +470,10 @@ void QingyuTextService::QueryAndRefresh(ITfContext* pic) {
 }
 
 void QingyuTextService::CommitCandidate(ITfContext* pic, size_t index) {
+    CommitCandidateWithSuffix(pic, index, L"");
+}
+
+void QingyuTextService::CommitCandidateWithSuffix(ITfContext* pic, size_t index, const std::wstring& suffix) {
     std::wstring text;
     if (index < m_candidates.size()) {
         text = m_candidates[index].text;
@@ -365,20 +484,31 @@ void QingyuTextService::CommitCandidate(ITfContext* pic, size_t index) {
     }
 
     std::string rawPy = m_pinyin;
+    std::wstring fullCommit = text + suffix;
     ResetInput();
 
-    auto* es = new UpdateCompositionEditSession(this, pic, L"", true, text);
+    auto* es = new UpdateCompositionEditSession(this, pic, L"", true, fullCommit);
     HRESULT hrSession = S_OK;
     pic->RequestEditSession(m_clientId, es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
     es->Release();
 
     uint64_t commitSeq = 0;
     bool aiPending = false;
-    if (m_pipe.Commit(rawPy, text, m_surrounding, commitSeq, aiPending) && aiPending) {
+    // Record user dict with the pure candidate text (without trailing punctuation),
+    // and only request ghost text when not ending with punctuation or still pass full text.
+    if (m_pipe.Commit(rawPy, text, m_surrounding, commitSeq, aiPending) && aiPending && suffix.empty()) {
         m_pendingAsyncSeq = commitSeq;
         m_pendingIsGhost = true;
         m_candWnd.StartAsyncPollTimer();
     }
+}
+
+void QingyuTextService::InsertDirectText(ITfContext* pic, const std::wstring& text) {
+    if (text.empty()) return;
+    auto* es = new InsertTextEditSession(this, pic, text);
+    HRESULT hrSession = S_OK;
+    pic->RequestEditSession(m_clientId, es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+    es->Release();
 }
 
 void QingyuTextService::CommitRaw(ITfContext* pic) {

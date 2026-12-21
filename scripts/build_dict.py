@@ -14,9 +14,30 @@ from collections import defaultdict
 URLS = [
     "https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/8105.dict.yaml",
     "https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/base.dict.yaml",
+    "https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/ext.dict.yaml",
 ]
 
-MAX_MULTI_CHAR_ENTRIES = 65000
+MAX_MULTI_CHAR_ENTRIES = 100000
+
+# High-frequency everyday spoken phrases guaranteed to stay in the dictionary
+# even when upstream dictionaries rank them lower or split them.
+ESSENTIAL_SPOKEN_PHRASES = [
+    ("bu tai xing", "不太行", 120000),
+    ("bu tai hao", "不太好", 150000),
+    ("bu tai dui", "不太对", 110000),
+    ("bu tai dong", "不太懂", 110000),
+    ("bu tai qing chu", "不太清楚", 120000),
+    ("zen me dou shi", "怎么都是", 120000),
+    ("zen me hui shi", "怎么回事", 150000),
+    ("zen me ban", "怎么办", 200000),
+    ("zen me yang", "怎么样", 220000),
+    ("you wen ti", "有问题", 160000),
+    ("mei wen ti", "没问题", 200000),
+    ("hai ke yi", "还可以", 180000),
+    ("cha bu duo", "差不多", 200000),
+    ("shu ru fa", "输入法", 200000),
+    ("ci yu lian xiang", "词语联想", 90000),
+]
 
 
 def fetch_lines(url: str):
@@ -68,7 +89,11 @@ def main():
     multi_words = {}
 
     for url in URLS:
-        lines = fetch_lines(url)
+        try:
+            lines = fetch_lines(url)
+        except Exception as exc:
+            print(f"Warning: skipping {url} ({exc})", flush=True)
+            continue
         for py, word, freq in parse_rime_yaml(lines):
             key = (py, word)
             if len(word) == 1:
@@ -77,6 +102,11 @@ def main():
             else:
                 if freq > multi_words.get(key, 0):
                     multi_words[key] = freq
+
+    for py, word, freq in ESSENTIAL_SPOKEN_PHRASES:
+        key = (py, word)
+        if freq > multi_words.get(key, 0):
+            multi_words[key] = freq
 
     # Keep all single chars + top frequent multi-char words
     sorted_multi = sorted(multi_words.items(), key=lambda kv: kv[1], reverse=True)[:MAX_MULTI_CHAR_ENTRIES]

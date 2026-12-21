@@ -112,13 +112,24 @@ fn handle_request(
             page,
             page_size,
         } => {
-            let (fast, ctx_snapshot) = {
+            let (fast, ai_pool, ctx_snapshot) = {
                 let mut eng = state.engine.lock().unwrap();
                 if !context.is_empty() {
                     eng.set_context(&context);
                 }
                 let q = eng.query_fast(&pinyin, page, page_size);
-                (q, eng.context().to_string())
+                // Give AI rerank a wider candidate pool (top 12) than the 5-item UI page
+                // so lower-ranked but contextually right phrases can be rescued.
+                let pool = if page == 0 {
+                    eng.query_fast(&pinyin, 0, page_size.max(12))
+                        .candidates
+                        .into_iter()
+                        .map(|c| c.text)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (q, pool, eng.context().to_string())
             };
 
             let cands: Vec<IpcCandidate> = fast
@@ -132,16 +143,17 @@ fn handle_request(
                 .collect();
 
             let generation = latest_input.fetch_add(1, Ordering::Relaxed) + 1;
+            let has_context = !ctx_snapshot.trim().is_empty();
             let should_ai = page == 0
-                && fast.syllables.len() >= 3
-                && !cands.is_empty()
+                && (fast.syllables.len() >= 3 || (fast.syllables.len() >= 2 && has_context))
+                && ai_pool.len() >= 2
                 && state.ai_enabled.load(Ordering::Relaxed);
 
             if should_ai {
                 let st = state.clone();
                 let latest_input = latest_input.clone();
                 let syls = fast.syllables;
-                let fast_texts: Vec<String> = cands.iter().map(|c| c.text.clone()).collect();
+                let fast_texts = ai_pool;
                 st.start_async(seq);
                 std::thread::spawn(move || {
                     // Coalesce rapid keystrokes, including those during model startup.

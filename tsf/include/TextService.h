@@ -61,6 +61,9 @@ private:
     bool IsComposing() const { return !m_pinyin.empty(); }
     void QueryAndRefresh(ITfContext* pic);
     void CommitCandidate(ITfContext* pic, size_t index);
+    void CommitCandidateWithSuffix(ITfContext* pic, size_t index, const std::wstring& suffix);
+    void InsertDirectText(ITfContext* pic, const std::wstring& text);
+    bool TryMapChinesePunctuation(WPARAM wParam, bool shift, bool toggleQuotes, std::wstring& out);
     void CommitRaw(ITfContext* pic);
     void CancelComposition(ITfContext* pic);
     void CancelOnFocusLoss();
@@ -79,6 +82,9 @@ private:
     CandidateWindow m_candWnd;
 
     bool m_chineseMode = true;
+    bool m_chinesePunct = true;
+    bool m_openDoubleQuote = true;
+    bool m_openSingleQuote = true;
     bool m_shiftDownAlone = false;
 
     std::string m_pinyin;
