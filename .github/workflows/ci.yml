@@ -110,13 +110,13 @@ jobs:
           Expand-Archive (Get-ChildItem *-lite.zip).FullName -DestinationPath pkg
           $dir = (Get-ChildItem pkg -Directory).FullName
           & "$dir\install-windows.ps1" -NoModels -NoOpenSettings
-          if (-not (Invoke-RestMethod http://127.0.0.1:18766/health).ok) { throw 'daemon 未响应' }
+          if (-not (Invoke-RestMethod http://127.0.0.1:18766/health).ok) { throw 'Daemon did not respond' }
           foreach ($f in 'rime_ice.schema.yaml', 'weasel.yaml', 'rime_ice.table.bin') {
-            if (-not (Test-Path "$env:APPDATA\Rime\build\$f")) { throw "小狼毫没有编译出 $f" }
+            if (-not (Test-Path "$env:APPDATA\Rime\build\$f")) { throw "Weasel did not compile $f" }
           }
-          if (-not (Select-String -Quiet 'qingyu_ai' "$env:APPDATA\Rime\build\rime_ice.schema.yaml")) { throw 'Lua 未挂载' }
+          if (-not (Select-String -Quiet 'qingyu_ai' "$env:APPDATA\Rime\build\rime_ice.schema.yaml")) { throw 'Qingyu Lua components are missing from the built schema' }
           & "$dir\uninstall-windows.ps1" -Purge
-          if (Get-Process qingyu-daemon -ErrorAction SilentlyContinue) { throw 'daemon 仍在运行' }
+          if (Get-Process qingyu-daemon -ErrorAction SilentlyContinue) { throw 'Daemon is still running after uninstall' }
 
       - name: 鼠须管 + 轻语
         if: runner.os == 'macOS'
