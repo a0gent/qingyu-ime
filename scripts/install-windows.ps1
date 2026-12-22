@@ -194,7 +194,9 @@ if ($LASTEXITCODE -ne 0) { throw '部署 Rime 配置失败' }
 if ($FilesOnly) { Say '仅部署文件，完成'; return }
 
 Say '注册开机自启并启动后台'
-Set-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'QingyuDaemon' -Value "`"$daemon`""
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey | Out-Null }
+Set-ItemProperty -LiteralPath $runKey -Name 'QingyuDaemon' -Value "`"$daemon`""
 try {
     $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\轻语输入法'
     New-Item -ItemType Directory -Force -Path $startMenu | Out-Null

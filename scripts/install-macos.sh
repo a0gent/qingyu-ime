@@ -62,6 +62,8 @@ find_squirrel() {
   for d in "/Library/Input Methods/Squirrel.app" "$HOME/Library/Input Methods/Squirrel.app"; do
     [ -d "$d" ] && { echo "$d"; return; }
   done
+  # 未安装时返回空路径，让调用方进入首次安装流程。
+  return 0
 }
 older_than() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]; }
 
