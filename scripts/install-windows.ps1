@@ -9,9 +9,11 @@
   已装有旧版小狼毫时不升级
 .PARAMETER FilesOnly
   只放文件：不装小狼毫、不注册自启、不启动（测试用）
+.PARAMETER NoOpenSettings
+  安装完成后不自动打开轻语设置页（静默测试用）
 #>
 [CmdletBinding()]
-param([switch]$WithVoice, [switch]$NoModels, [switch]$KeepWeasel, [switch]$FilesOnly)
+param([switch]$WithVoice, [switch]$NoModels, [switch]$KeepWeasel, [switch]$FilesOnly, [switch]$NoOpenSettings)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # PowerShell 5.1 的进度条会让下载慢几十倍
@@ -193,6 +195,19 @@ if ($FilesOnly) { Say '仅部署文件，完成'; return }
 
 Say '注册开机自启并启动后台'
 Set-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'QingyuDaemon' -Value "`"$daemon`""
+try {
+    $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\轻语输入法'
+    New-Item -ItemType Directory -Force -Path $startMenu | Out-Null
+    $ws = New-Object -ComObject WScript.Shell
+    $lnk = $ws.CreateShortcut((Join-Path $startMenu '轻语输入法设置.lnk'))
+    $lnk.TargetPath = $daemon
+    $lnk.Arguments = '--settings'
+    $lnk.WorkingDirectory = Split-Path -Parent $daemon
+    $lnk.Description = '打开轻语输入法设置面板'
+    $lnk.Save()
+} catch {
+    Write-Warning "创建开始菜单快捷方式失败（$_）"
+}
 Start-Process -FilePath $daemon -WorkingDirectory (Split-Path -Parent $daemon)
 $healthy = $false
 for ($i = 0; $i -lt 10 -and -not $healthy; $i++) {
@@ -207,6 +222,11 @@ if (-not (Get-Process -Name 'WeaselServer' -ErrorAction SilentlyContinue)) {
 }
 $code = Invoke-Program (Join-Path $weasel 'WeaselDeployer.exe') '/deploy'
 if ($code -ne 0) { Write-Warning "重新部署返回 $code，可在小狼毫托盘菜单里手动「重新部署」" }
+
+if (-not $NoOpenSettings) {
+    Say '打开轻语输入法设置面板'
+    Start-Process -FilePath $daemon -ArgumentList '--settings' -WorkingDirectory (Split-Path -Parent $daemon)
+}
 
 Write-Host @'
 

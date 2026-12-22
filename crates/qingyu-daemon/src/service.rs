@@ -20,9 +20,17 @@ pub enum Outcome<T> {
     Unavailable,
 }
 
+pub struct DownloadStatus {
+    pub active: bool,
+    pub target: String,
+    pub message: String,
+}
+
 pub struct Service {
     pub llm: Arc<LlmManager>,
     pub voice: Voice,
+    home: std::path::PathBuf,
+    download: Arc<Mutex<DownloadStatus>>,
     context: Arc<Mutex<String>>,
     reranks: Mutex<LruCache<RerankKey, Option<RerankResult>>>,
     predictions: Mutex<LruCache<String, Option<Prediction>>>,
@@ -35,12 +43,80 @@ impl Service {
         let sink = context.clone();
         Arc::new(Self {
             llm,
-            voice: Voice::new(home, move |text| push_context(&sink, text)),
+            voice: Voice::new(home.clone(), move |text| push_context(&sink, text)),
+            home,
+            download: Arc::new(Mutex::new(DownloadStatus {
+                active: false,
+                target: String::new(),
+                message: String::new(),
+            })),
             context,
             reranks: Mutex::new(LruCache::new(256)),
             predictions: Mutex::new(LruCache::new(128)),
             last_latency_ms: AtomicU64::new(0),
         })
+    }
+
+    pub fn home(&self) -> &std::path::Path {
+        &self.home
+    }
+
+    pub fn model_presence(&self) -> (bool, bool) {
+        let models = self.home.join("models");
+        (
+            models.join("Qwen3-0.6B-Q4_K_M.gguf").is_file(),
+            models.join("LFM2-350M-Q4_0.gguf").is_file(),
+        )
+    }
+
+    pub fn download_status(&self) -> (bool, String, String) {
+        let d = self.download.lock().unwrap();
+        (d.active, d.target.clone(), d.message.clone())
+    }
+
+    pub fn start_download(&self, target: &str) -> Result<(), &'static str> {
+        let files: Vec<(&'static str, std::path::PathBuf)> = match target {
+            "smart" => vec![(
+                "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
+                self.home.join("models").join("Qwen3-0.6B-Q4_K_M.gguf"),
+            )],
+            "light" => vec![(
+                "https://huggingface.co/LiquidAI/LFM2-350M-GGUF/resolve/main/LFM2-350M-Q4_0.gguf",
+                self.home.join("models").join("LFM2-350M-Q4_0.gguf"),
+            )],
+            "voice" => vec![
+                (
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx",
+                    self.home.join("asr").join("model.int8.onnx"),
+                ),
+                (
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt",
+                    self.home.join("asr").join("tokens.txt"),
+                ),
+            ],
+            _ => return Err("未知的下载目标"),
+        };
+        {
+            let mut d = self.download.lock().unwrap();
+            if d.active {
+                return Err("已有下载任务正在进行");
+            }
+            d.active = true;
+            d.target = target.to_string();
+            d.message = "正在连接...".to_string();
+        }
+        let state = self.download.clone();
+        let target_name = target.to_string();
+        std::thread::spawn(move || {
+            let res = download_files(&files, &state);
+            let mut d = state.lock().unwrap();
+            d.active = false;
+            d.message = match res {
+                Ok(()) => format!("{target_name} 下载完成"),
+                Err(e) => format!("下载失败：{e}"),
+            };
+        });
+        Ok(())
     }
 
     pub fn rerank(
@@ -112,6 +188,47 @@ fn push_context(ctx: &Mutex<String>, text: &str) {
     let mut g = ctx.lock().unwrap();
     g.push_str(text);
     *g = tail_chars(&g, CONTEXT_CHARS).to_string();
+}
+
+fn download_files(files: &[(&str, std::path::PathBuf)], state: &Mutex<DownloadStatus>) -> Result<(), String> {
+    use std::io::{Read, Write};
+    for (url, dest) in files {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        state.lock().unwrap().message = format!("正在下载 {name}...");
+        let resp = ureq::get(url)
+            .timeout(Duration::from_secs(30))
+            .call()
+            .map_err(|e| e.to_string())?;
+        let total = resp
+            .header("Content-Length")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let part = dest.with_extension("part");
+        let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+        let mut reader = resp.into_reader();
+        let mut buf = [0u8; 64 * 1024];
+        let mut done: u64 = 0;
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            done += n as u64;
+            if let Some(pct) = (done * 100).checked_div(total) {
+                state.lock().unwrap().message = format!("{name} {pct}% ({} MB)", done / 1_048_576);
+            } else {
+                state.lock().unwrap().message = format!("{name} 已下载 {} MB", done / 1_048_576);
+            }
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        drop(out);
+        std::fs::rename(&part, dest).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

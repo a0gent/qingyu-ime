@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>轻语输入法设置</title>
+<style>
+  :root {
+    --bg: #f4f7f6;
+    --card: #ffffff;
+    --text: #111827;
+    --muted: #6b7280;
+    --border: #e5e7eb;
+    --accent: #0f766e;
+    --accent-hover: #0d625b;
+    --accent-soft: #ccfbf1;
+    --warn: #b45309;
+    --warn-bg: #fef3c7;
+    --ok: #047857;
+    --ok-bg: #d1fae5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --border: #334155;
+      --accent: #14b8a6;
+      --accent-hover: #0d9488;
+      --accent-soft: #134e4a;
+      --warn: #fbbf24;
+      --warn-bg: #451a03;
+      --ok: #34d399;
+      --ok-bg: #064e3b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    font-family: "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .wrap { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 2px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 9px; background: var(--accent);
+    color: #fff; display: grid; place-items: center; font-weight: 700; font-size: 18px;
+  }
+  h1 { font-size: 19px; margin: 0; }
+  .ver { font-size: 12px; color: var(--muted); }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 16px 18px;
+  }
+  .card h2 { font-size: 14px; margin: 0 0 12px 0; color: var(--muted); font-weight: 600; }
+  .row {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 8px 0; border-top: 1px solid var(--border);
+  }
+  .row:first-of-type { border-top: none; padding-top: 0; }
+  .row:last-of-type { padding-bottom: 0; }
+  .label { font-size: 14px; font-weight: 500; }
+  .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 999px;
+    font-size: 12px; font-weight: 600;
+  }
+  .badge.ok { background: var(--ok-bg); color: var(--ok); }
+  .badge.warn { background: var(--warn-bg); color: var(--warn); }
+  select, button {
+    font: inherit; font-size: 13px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+    padding: 6px 10px;
+  }
+  button {
+    cursor: pointer; font-weight: 500; transition: background .15s, border-color .15s;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  button.primary {
+    background: var(--accent); color: #fff; border-color: var(--accent);
+  }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .toast {
+    position: fixed; bottom: 18px; right: 18px;
+    background: var(--text); color: var(--card);
+    padding: 9px 14px; border-radius: 8px; font-size: 13px;
+    opacity: 0; transform: translateY(8px); transition: all .2s; pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  code { font-size: 12px; color: var(--muted); word-break: break-all; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo">轻</div>
+      <div>
+        <h1>轻语输入法设置</h1>
+        <div class="ver" id="ver">正在连接后台...</div>
+      </div>
+    </div>
+    <span class="badge ok" id="daemonBadge">运行中</span>
+  </header>
+
+  <section class="card">
+    <h2>AI 预测与重排</h2>
+    <div class="row">
+      <div>
+        <div class="label">AI 模型档位</div>
+        <div class="sub">切换后立即生效并保存到配置文件</div>
+      </div>
+      <select id="tier">
+        <option value="smart">主力聪明 (Qwen3-0.6B)</option>
+        <option value="light">轻量极速 (LFM2-350M)</option>
+        <option value="off">关闭 AI（纯雾凇拼音）</option>
+      </select>
+    </div>
+    <div class="row">
+      <div>
+        <div class="label">算力后端</div>
+        <div class="sub" id="backendSub">当前后端：-</div>
+      </div>
+      <select id="device">
+        <option value="auto">显卡优先，失败自动用 CPU</option>
+        <option value="cpu">仅 CPU</option>
+      </select>
+    </div>
+    <div class="row">
+      <div>
+        <div class="label">闲置自动卸载</div>
+        <div class="sub">长时间不打字时自动释放内存</div>
+      </div>
+      <select id="idle">
+        <option value="180">3 分钟</option>
+        <option value="300">5 分钟</option>
+        <option value="0">常驻不卸载</option>
+      </select>
+    </div>
+    <div class="row">
+      <div>
+        <div class="label">AI 模型文件状态</div>
+        <div class="sub" id="llmModelSub">检查中...</div>
+      </div>
+      <div class="actions">
+        <button id="btnDlSmart" onclick="download('smart')">下载 Qwen3-0.6B</button>
+        <button id="btnDlLight" onclick="download('light')">下载 LFM2-350M</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" id="voice-section">
+    <h2>离线语音输入（Ctrl+Alt+V）</h2>
+    <div class="row">
+      <div>
+        <div class="label">语音模型状态（SenseVoiceSmall）</div>
+        <div class="sub" id="voiceSub">检查中...</div>
+      </div>
+      <div class="actions">
+        <span class="badge warn" id="voiceBadge">未下载</span>
+        <button class="primary" id="btnDlVoice" onclick="download('voice')">一键下载语音模型</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>快捷操作与维护</h2>
+    <div class="row">
+      <div>
+        <div class="label">小狼毫（Weasel）与输入法工具</div>
+        <div class="sub">修改 Rime 配置或切换输入法后可重新部署</div>
+      </div>
+      <div class="actions">
+        <button class="primary" onclick="action('/v1/actions/redeploy-weasel', '已触发重新部署小狼毫')">重新部署小狼毫</button>
+        <button onclick="action('/v1/actions/osk', '已切换屏幕键盘')">屏幕键盘</button>
+        <button onclick="action('/v1/actions/open-logs', '已打开日志目录')">打开日志目录</button>
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <div class="label">下载进度</div>
+        <div class="sub" id="dlStatus">当前无下载任务</div>
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <div class="label">配置文件与日志路径</div>
+        <div class="sub">配置：<code id="cfgPath">-</code></div>
+        <div class="sub">日志：<code id="logPath">-</code></div>
+      </div>
+    </div>
+  </section>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+const TOKEN = "__QINGYU_TOKEN__";
+const headers = { "Content-Type": "application/json", "X-Qingyu-Token": TOKEN };
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? { headers: { "X-Qingyu-Token": TOKEN } } : {
+    method: "POST", headers, body: JSON.stringify(body)
+  });
+  return res.json();
+}
+
+async function refresh() {
+  try {
+    const s = await api("/v1/status");
+    if (!s.ok) return;
+    document.getElementById("ver").textContent = `版本 v${s.version} · 状态：${s.llm.state}`;
+    document.getElementById("tier").value = s.settings.tier;
+    document.getElementById("device").value = s.settings.device;
+    document.getElementById("idle").value = String(s.settings.idle_unload_secs);
+    document.getElementById("backendSub").textContent = `当前后端：${s.llm.backend || "未加载"}`;
+
+    const m = s.models || {};
+    document.getElementById("llmModelSub").textContent =
+      `Qwen3-0.6B: ${m.smart ? "已就绪" : "未下载"} · LFM2-350M: ${m.light ? "已就绪" : "未下载"}`;
+    document.getElementById("btnDlSmart").textContent = m.smart ? "已下载 Qwen3" : "下载 Qwen3-0.6B";
+    document.getElementById("btnDlSmart").disabled = !!m.smart;
+    document.getElementById("btnDlLight").textContent = m.light ? "已下载 LFM2" : "下载 LFM2-350M";
+    document.getElementById("btnDlLight").disabled = !!m.light;
+
+    const vReady = !!(s.voice && s.voice.available);
+    const vb = document.getElementById("voiceBadge");
+    vb.textContent = vReady ? "已就绪" : "未下载";
+    vb.className = "badge " + (vReady ? "ok" : "warn");
+    document.getElementById("voiceSub").textContent = vReady
+      ? `状态：${s.voice.state}（按 Ctrl+Alt+V 开始/结束语音输入）`
+      : "未检测到语音模型，点击右侧按钮下载（约 240 MB）";
+    document.getElementById("btnDlVoice").disabled = vReady;
+
+    if (s.paths) {
+      document.getElementById("cfgPath").textContent = s.paths.config || "-";
+      document.getElementById("logPath").textContent = s.paths.logs || "-";
+    }
+    if (s.download) {
+      const d = s.download;
+      document.getElementById("dlStatus").textContent = d.active
+        ? `正在下载 ${d.target}：${d.message}`
+        : (d.message || "当前无下载任务");
+    }
+  } catch (e) {
+    document.getElementById("daemonBadge").textContent = "未连接";
+    document.getElementById("daemonBadge").className = "badge warn";
+  }
+}
+
+async function saveConfig() {
+  const res = await api("/v1/config", {
+    tier: document.getElementById("tier").value,
+    device: document.getElementById("device").value,
+    idle_unload_secs: Number(document.getElementById("idle").value),
+  });
+  toast(res.ok ? "设置已保存并生效" : ("保存失败：" + res.error));
+  refresh();
+}
+
+async function download(target) {
+  const res = await api("/v1/download", { target });
+  toast(res.ok ? `已开始下载 ${target}` : (res.error || "无法启动下载"));
+  refresh();
+}
+
+async function action(path, okMsg) {
+  const res = await api(path, {});
+  toast(res.ok ? (res.message || okMsg) : (res.error || "操作失败"));
+}
+
+document.getElementById("tier").addEventListener("change", saveConfig);
+document.getElementById("device").addEventListener("change", saveConfig);
+document.getElementById("idle").addEventListener("change", saveConfig);
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

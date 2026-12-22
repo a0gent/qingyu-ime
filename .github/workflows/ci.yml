@@ -109,7 +109,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Expand-Archive (Get-ChildItem *-lite.zip).FullName -DestinationPath pkg
           $dir = (Get-ChildItem pkg -Directory).FullName
-          & "$dir\install-windows.ps1" -NoModels
+          & "$dir\install-windows.ps1" -NoModels -NoOpenSettings
           if (-not (Invoke-RestMethod http://127.0.0.1:18766/health).ok) { throw 'daemon 未响应' }
           foreach ($f in 'rime_ice.schema.yaml', 'weasel.yaml', 'rime_ice.table.bin') {
             if (-not (Test-Path "$env:APPDATA\Rime\build\$f")) { throw "小狼毫没有编译出 $f" }

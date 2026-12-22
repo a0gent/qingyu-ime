@@ -22,6 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "\
 qingyu-daemon                               启动后台
+qingyu-daemon --settings                    启动后台并打开轻语设置（仅 Windows）
 qingyu-daemon --osk                         启动后台并打开屏幕键盘（仅 Windows）
 qingyu-daemon deploy --source <配置包> [--user-dir <Rime 用户目录>]
 qingyu-daemon undeploy [--user-dir <Rime 用户目录>]
@@ -36,7 +37,10 @@ fn main() -> ExitCode {
             .map(PathBuf::from)
     };
     match args.first().map(String::as_str) {
-        None | Some("--osk") => run(args.iter().any(|a| a == "--osk")),
+        None | Some("--osk") | Some("--settings") => run(
+            args.iter().any(|a| a == "--osk"),
+            args.iter().any(|a| a == "--settings"),
+        ),
         Some("deploy") => match option("--source") {
             Some(source) => {
                 let user = option("--user-dir").unwrap_or_else(deploy::default_user_dir);
@@ -94,7 +98,7 @@ fn report(done: &str, user: &Path, result: std::io::Result<deploy::Report>) -> E
     }
 }
 
-fn run(show_osk: bool) -> ExitCode {
+fn run(show_osk: bool, open_settings: bool) -> ExitCode {
     let home = paths::home_dir();
     let run_dir = home.join("run");
     if let Err(e) = std::fs::create_dir_all(&home).and_then(|()| paths::private_dir(&run_dir)) {
@@ -103,8 +107,13 @@ fn run(show_osk: bool) -> ExitCode {
     }
     let Some(_lock) = process::single_instance(&run_dir.join("daemon.lock")) else {
         #[cfg(windows)]
-        if show_osk {
-            ui::tray::ask_running_instance_to_show_osk();
+        {
+            if show_osk {
+                ui::tray::ask_running_instance_to_show_osk();
+            }
+            if open_settings {
+                ui::tray::ask_running_instance_to_open_settings();
+            }
         }
         eprintln!("qingyu-daemon 已在运行");
         return ExitCode::SUCCESS;
@@ -148,13 +157,13 @@ fn run(show_osk: bool) -> ExitCode {
     #[cfg(windows)]
     {
         let worker = std::thread::spawn(move || mailbox.run());
-        ui::tray::run(service.clone(), show_osk);
+        ui::tray::run(service.clone(), show_osk, open_settings, port);
         process::request_quit();
         let _ = worker.join();
     }
     #[cfg(not(windows))]
     {
-        let _ = show_osk;
+        let _ = (show_osk, open_settings);
         mailbox.run();
     }
 

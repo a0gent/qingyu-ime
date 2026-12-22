@@ -35,6 +35,18 @@ impl Request {
     }
 }
 
+const SETTINGS_HTML: &str = include_str!("settings_ui.html");
+
+fn session_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        format!("{:x}-{:x}", std::process::id(), nanos)
+    })
+}
+
 type Reply = (u16, Value);
 
 fn error(status: u16, message: &str) -> Reply {
@@ -68,12 +80,20 @@ pub fn serve(listener: TcpListener, service: Arc<Service>) {
 fn handle(mut stream: TcpStream, service: &Service) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_write_timeout(Some(IO_DEADLINE))?;
-    let (status, body) = match read_request(&mut stream) {
+    let (status, content_type, body) = match read_request(&mut stream) {
         Ok(req) => match guard(&req) {
-            Some(denied) => denied,
-            None => route(&req, service),
+            Some(denied) => (denied.0, "application/json; charset=utf-8", denied.1.to_string()),
+            None if req.method == "GET" && req.path == "/settings" => (
+                200,
+                "text/html; charset=utf-8",
+                SETTINGS_HTML.replace("__QINGYU_TOKEN__", session_token()),
+            ),
+            None => {
+                let (s, v) = route(&req, service);
+                (s, "application/json; charset=utf-8", v.to_string())
+            }
         },
-        Err(reply) => reply,
+        Err(reply) => (reply.0, "application/json; charset=utf-8", reply.1.to_string()),
     };
     let reason = match status {
         200 => "OK",
@@ -86,10 +106,9 @@ fn handle(mut stream: TcpStream, service: &Service) -> std::io::Result<()> {
         413 => "Payload Too Large",
         _ => "Error",
     };
-    let body = body.to_string();
     write!(
         stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )?;
     stream.flush()?;
@@ -175,15 +194,28 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, Reply> {
     Ok(req)
 }
 
+fn is_local_origin(origin: &str) -> bool {
+    let rest = origin.strip_prefix("http://").unwrap_or("");
+    let host = rest.rsplit_once(':').map_or(rest, |(h, _)| h);
+    matches!(host, "127.0.0.1" | "localhost")
+}
+
 fn guard(req: &Request) -> Option<Reply> {
     let host = req.header("host").unwrap_or("");
     let name = host.rsplit_once(':').map_or(host, |(h, _)| h);
     if !matches!(name, "127.0.0.1" | "localhost") {
         return Some(error(403, "bad host"));
     }
-    let cross_site = req.header("sec-fetch-site").is_some_and(|v| v != "none");
-    if req.header("origin").is_some() || cross_site {
+    let cross_site = req
+        .header("sec-fetch-site")
+        .is_some_and(|v| !matches!(v, "none" | "same-origin"));
+    if cross_site {
         return Some(error(403, "browser requests are not allowed"));
+    }
+    if let Some(origin) = req.header("origin") {
+        if !is_local_origin(origin) || req.header("x-qingyu-token") != Some(session_token()) {
+            return Some(error(403, "browser requests are not allowed"));
+        }
     }
     None
 }
@@ -231,6 +263,12 @@ struct ConfigBody {
     idle_unload_secs: Option<u64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DownloadBody {
+    target: String,
+}
+
 fn parse<'a, T: Deserialize<'a>>(req: &'a Request) -> Result<T, Reply> {
     serde_json::from_slice(&req.body).map_err(|e| error(400, &format!("bad json: {e}")))
 }
@@ -244,13 +282,28 @@ fn route(req: &Request, service: &Service) -> Reply {
         ("GET", "/v1/context") => Ok(context_info(service)),
         ("POST", "/v1/context") => context(req, service),
         ("POST", "/v1/config") => config(req, service),
+        ("POST", "/v1/download") => download(req, service),
+        ("POST", "/v1/actions/redeploy-weasel") => Ok(redeploy_weasel()),
+        ("POST", "/v1/actions/open-logs") => Ok(open_logs(service)),
+        ("POST", "/v1/actions/osk") => Ok(toggle_osk()),
         ("POST", "/v1/voice/toggle") => Ok(match service.voice.toggle() {
             Ok(state) => (200, json!({ "ok": true, "state": state })),
             Err(reason) => (200, json!({ "ok": false, "error": reason })),
         }),
         (
             _,
-            "/health" | "/v1/status" | "/v1/rerank" | "/v1/predict" | "/v1/context" | "/v1/config" | "/v1/voice/toggle",
+            "/health"
+            | "/settings"
+            | "/v1/status"
+            | "/v1/rerank"
+            | "/v1/predict"
+            | "/v1/context"
+            | "/v1/config"
+            | "/v1/download"
+            | "/v1/actions/redeploy-weasel"
+            | "/v1/actions/open-logs"
+            | "/v1/actions/osk"
+            | "/v1/voice/toggle",
         ) => Err(error(405, "method not allowed")),
         _ => Err(error(404, "not found")),
     };
@@ -260,6 +313,9 @@ fn route(req: &Request, service: &Service) -> Reply {
 fn status(service: &Service) -> Reply {
     let settings = service.llm.settings();
     let (state, backend) = service.llm.status();
+    let (smart_ready, light_ready) = service.model_presence();
+    let (dl_active, dl_target, dl_message) = service.download_status();
+    let home = service.home();
     (
         200,
         json!({
@@ -273,7 +329,14 @@ fn status(service: &Service) -> Reply {
                 "model": service.llm.model_name(),
                 "last_latency_ms": service.last_latency_ms(),
             },
+            "models": { "smart": smart_ready, "light": light_ready },
             "voice": { "available": service.voice.available(), "state": service.voice.state() },
+            "download": { "active": dl_active, "target": dl_target, "message": dl_message },
+            "paths": {
+                "home": home.display().to_string(),
+                "config": home.join("config.json").display().to_string(),
+                "logs": home.join("logs").display().to_string(),
+            },
         }),
     )
 }
@@ -337,6 +400,54 @@ fn config(req: &Request, service: &Service) -> Result<Reply, Reply> {
         service.clear_cache();
     }
     Ok((200, json!({ "ok": true, "settings": settings })))
+}
+
+fn download(req: &Request, service: &Service) -> Result<Reply, Reply> {
+    let body: DownloadBody = parse(req)?;
+    Ok(match service.start_download(&body.target) {
+        Ok(()) => (200, json!({ "ok": true })),
+        Err(msg) => (200, json!({ "ok": false, "error": msg })),
+    })
+}
+
+fn redeploy_weasel() -> Reply {
+    #[cfg(windows)]
+    {
+        match crate::ui::tray::redeploy_weasel() {
+            Ok(()) => (200, json!({ "ok": true, "message": "已触发小狼毫重新部署" })),
+            Err(e) => (200, json!({ "ok": false, "error": e })),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        (200, json!({ "ok": false, "error": "仅 Windows 支持小狼毫重新部署" }))
+    }
+}
+
+fn open_logs(service: &Service) -> Reply {
+    let dir = service.home().join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(windows)]
+    {
+        crate::ui::tray::open_dir(&dir);
+        (200, json!({ "ok": true, "message": "已打开日志目录" }))
+    }
+    #[cfg(not(windows))]
+    {
+        (200, json!({ "ok": true, "message": dir.display().to_string() }))
+    }
+}
+
+fn toggle_osk() -> Reply {
+    #[cfg(windows)]
+    {
+        crate::ui::osk::toggle();
+        (200, json!({ "ok": true }))
+    }
+    #[cfg(not(windows))]
+    {
+        (200, json!({ "ok": false, "error": "仅 Windows 支持屏幕键盘" }))
+    }
 }
 
 #[cfg(test)]
