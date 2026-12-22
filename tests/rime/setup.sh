@@ -16,7 +16,9 @@ fetch https://github.com/rime/squirrel/releases/download/1.1.2/Squirrel-1.1.2.pk
   614746013212937623d5bbab9901e9c43d1ec937aa32307d6b6092a05e308287 squirrel.pkg
 fetch https://github.com/rime/librime/releases/download/1.16.0/rime-a251145-macOS-universal.tar.bz2 \
   e4c9a8767a456f2550f1242921b7656c6e6be088c89a921274bd5d4404f58b99 librime.tar.bz2
-[ -d "$out/pkg" ] || pkgutil --expand-full "$out/squirrel.pkg" "$out/pkg"
+# Rust 的 CI 缓存可能只恢复 target 下展开目录的一部分，始终从校验过的安装包重新展开。
+rm -rf "$out/pkg"
+pkgutil --expand-full "$out/squirrel.pkg" "$out/pkg"
 tar -xjf "$out/librime.tar.bz2" -C "$out" dist/include
 app=$(find "$out/pkg" -maxdepth 4 -name Squirrel.app | head -1)
 
