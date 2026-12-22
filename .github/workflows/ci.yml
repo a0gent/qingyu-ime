@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONUTF8: "1"
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows-x64, os: windows-latest }
+          - { platform: macos-arm64, os: macos-latest }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 标签必须与 Cargo 版本一致
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Rust 工具链
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v6
+        with:
+          path: target/downloads
+          key: downloads-${{ matrix.platform }}-${{ hashFiles('scripts/package.py') }}
+
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+
+      - name: 组装 Rime 配置包（锁定的雾凇拼音 + 轻语配置）
+        run: python scripts/fetch_rime_ice.py --out dist/rime
+
+      - name: 用官方 librime 真实部署并敲键验证配置
+        if: matrix.platform == 'macos-arm64'
+        run: |
+          tests/rime/setup.sh
+          python tests/rime/test_rime.py
+
+      - name: 打包
+        run: |
+          python scripts/package.py --platform ${{ matrix.platform }}
+          if [[ $GITHUB_REF == refs/tags/v* || $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            python scripts/package.py --platform ${{ matrix.platform }} --full
+          fi
+
+      - name: 用最终安装包测试安装与卸载
+        run: |
+          export QINGYU_PACKAGE=$(ls -d "$PWD"/dist/stage/*-lite)
+          python tests/test_scripts.py
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: QingyuIME-${{ matrix.platform }}
+          path: |
+            dist/QingyuIME-*
+          if-no-files-found: error
+          compression-level: 0
+
+  # 在干净的虚拟机上连官方前端一起真装一遍。依赖外部安装器和图形会话，不阻塞发布。
+  install-smoke:
+    name: 实装 ${{ matrix.platform }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows-x64, os: windows-latest }
+          - { platform: macos-arm64, os: macos-latest }
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: QingyuIME-${{ matrix.platform }}
+
+      - name: 小狼毫 + 轻语
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive (Get-ChildItem *-lite.zip).FullName -DestinationPath pkg
+          $dir = (Get-ChildItem pkg -Directory).FullName
+          & "$dir\install-windows.ps1" -NoModels
+          if (-not (Invoke-RestMethod http://127.0.0.1:18766/health).ok) { throw 'daemon 未响应' }
+          foreach ($f in 'rime_ice.schema.yaml', 'weasel.yaml', 'rime_ice.table.bin') {
+            if (-not (Test-Path "$env:APPDATA\Rime\build\$f")) { throw "小狼毫没有编译出 $f" }
+          }
+          if (-not (Select-String -Quiet 'qingyu_ai' "$env:APPDATA\Rime\build\rime_ice.schema.yaml")) { throw 'Lua 未挂载' }
+          & "$dir\uninstall-windows.ps1" -Purge
+          if (Get-Process qingyu-daemon -ErrorAction SilentlyContinue) { throw 'daemon 仍在运行' }
+
+      - name: 鼠须管 + 轻语
+        if: runner.os == 'macOS'
+        run: |
+          mkdir pkg && tar -xzf QingyuIME-*-lite.tar.gz -C pkg
+          cd pkg/*/
+          ./install-macos.sh --no-models
+          curl -fsS http://127.0.0.1:18766/health
+          launchctl print "gui/$(id -u)/org.qingyu.daemon" | grep -q 'state = running'
+          ./uninstall-macos.sh --purge
+          if pgrep -x qingyu-daemon; then echo 'daemon 仍在运行' >&2; exit 1; fi
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && cat ./*.sha256 > SHA256SUMS && sha256sum -c SHA256SUMS && rm ./*.sha256)
+          gh release create "$GITHUB_REF_NAME" dist/* --title "轻语输入法 $GITHUB_REF_NAME" \
+            --notes-file docs/RELEASE_NOTES.md --verify-tag

@@ -1,0 +1,92 @@
+# 轻语输入法 · 鼠须管外观（macOS 专属）。颜色为 0xBBGGRR，与 Windows 端同一套配色。
+patch:
+  show_notifications_when: appropriate
+
+  style/color_scheme: qingyu_light
+  style/color_scheme_dark: qingyu_dark   # 跟随系统深色模式
+  style/candidate_list_layout: linear    # 横排（等价于旧写法 horizontal: true）
+  style/text_orientation: horizontal
+  style/inline_preedit: true
+  style/inline_candidate: false
+  style/memorize_size: true
+  style/translucency: false
+  style/corner_radius: 10
+  style/hilited_corner_radius: 6
+  style/border_width: 4
+  style/border_height: 2
+  style/line_spacing: 6
+  style/spacing: 8
+  style/shadow_size: 3
+  style/candidate_format: "[label] [candidate] [comment]"
+  style/font_face: "PingFangSC-Regular"
+  style/font_point: 16
+  style/label_font_face: "PingFangSC-Regular"
+  style/label_font_point: 12
+  style/comment_font_face: "PingFangSC-Regular"
+  style/comment_font_point: 12
+
+  preset_color_schemes/qingyu_light:
+    name: 轻语·晨／Qingyu Light
+    author: QingyuIME
+    back_color: 0xFFFFFF
+    border_color: 0xEBE7E5
+    text_color: 0x80726B
+    hilited_text_color: 0x29231F
+    hilited_back_color: 0xF8F5F3
+    label_color: 0x9E918A
+    candidate_text_color: 0x29231F
+    comment_text_color: 0x9E918A
+    hilited_candidate_back_color: 0xF06444
+    hilited_candidate_text_color: 0xFFFFFF
+    hilited_candidate_label_color: 0xFFDDD5
+    hilited_comment_text_color: 0xFFDDD5
+
+  preset_color_schemes/qingyu_dark:
+    name: 轻语·夜／Qingyu Dark
+    author: QingyuIME
+    back_color: 0x26211F
+    border_color: 0x3E3734
+    text_color: 0xADA19A
+    hilited_text_color: 0xECE8E6
+    hilited_back_color: 0x332D2A
+    label_color: 0x90847D
+    candidate_text_color: 0xECE8E6
+    comment_text_color: 0x90847D
+    hilited_candidate_back_color: 0xF06444
+    hilited_candidate_text_color: 0xFFFFFF
+    hilited_candidate_label_color: 0xFFDDD5
+    hilited_comment_text_color: 0xFFDDD5
+
+  # 终端 / IDE / 代码编辑器：默认英文，按一下 Shift 即可切中文。
+  app_options/+:
+    com.apple.Terminal: { ascii_mode: true, no_inline: true }
+    com.googlecode.iterm2: { ascii_mode: true, no_inline: true }
+    net.kovidgoyal.kitty: { ascii_mode: true, no_inline: true }
+    com.github.wez.wezterm: { ascii_mode: true, no_inline: true }
+    org.alacritty: { ascii_mode: true, no_inline: true }
+    com.mitchellh.ghostty: { ascii_mode: true, no_inline: true }
+    dev.warp.Warp-Stable: { ascii_mode: true, no_inline: true }
+    co.zeit.hyper: { ascii_mode: true, no_inline: true }
+    com.microsoft.VSCode: { ascii_mode: true }
+    com.microsoft.VSCodeInsiders: { ascii_mode: true }
+    com.todesktop.230313mzl4w4u92: { ascii_mode: true }
+    com.exafunction.windsurf: { ascii_mode: true }
+    com.trae.app: { ascii_mode: true }
+    dev.zed.Zed: { ascii_mode: true }
+    com.apple.dt.Xcode: { ascii_mode: true }
+    com.jetbrains.intellij: { ascii_mode: true }
+    com.jetbrains.intellij.ce: { ascii_mode: true }
+    com.jetbrains.pycharm: { ascii_mode: true }
+    com.jetbrains.pycharm.ce: { ascii_mode: true }
+    com.jetbrains.WebStorm: { ascii_mode: true }
+    com.jetbrains.goland: { ascii_mode: true }
+    com.jetbrains.CLion: { ascii_mode: true }
+    com.jetbrains.rustrover: { ascii_mode: true }
+    com.jetbrains.rider: { ascii_mode: true }
+    com.jetbrains.PhpStorm: { ascii_mode: true }
+    com.jetbrains.datagrip: { ascii_mode: true }
+    com.google.android.studio: { ascii_mode: true }
+    com.sublimetext.4: { ascii_mode: true }
+    com.sublimetext.3: { ascii_mode: true }
+    com.neovide.neovide: { ascii_mode: true }
+    org.vim.MacVim: { ascii_mode: true, no_inline: true, vim_mode: true }

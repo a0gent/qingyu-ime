@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "qingyu-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "qingyu-daemon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "qingyu-core",
  "serde",

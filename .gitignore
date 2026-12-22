@@ -1,8 +1,4 @@
 /target
-/tsf/build
-/data/qingyu_dict.tsv
-/data/user_dict.tsv
-/models/*.gguf
-/llama
 /dist
-*.zip
+__pycache__/
+.DS_Store

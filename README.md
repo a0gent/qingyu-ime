@@ -1,42 +1,102 @@
-# 轻语输入法 (QingyuIME)
+# 轻语输入法 QingyuIME
 
-面向 **Windows 10/11 (x64)** 的原生 **TSF 离线轻量 AI 全拼输入法**，免外挂 Ollama，推理引擎与双档模型内置开箱即用。
+**完全离线、看得懂上文的中文输入法，支持 Windows 与 macOS。**
 
-## 核心特性
-- **原生 Windows TSF 架构**：薄 C++20 TSF DLL (`qingyu_tsf.dll`) + Rust 后台预测引擎 (`qingyu-daemon.exe`)，通过 Windows Named Pipe 异步通信，不抢焦点、支持 UWP 与桌面应用。
-- **快慢双轨预测（零卡手）**：
-  - **快轨（<2ms，纯 CPU）**：全拼智能切分（支持 `'` 隔音、声母简拼、未输完前缀）+ 7.3 万词条开源现代汉语词库（基于 `rime-ice` 构建）+ Viterbi 整句解码 + 用户词频自学习。
-  - **慢轨（内置 `llama.cpp`）**：异步进行**长句拼音语义重排/纠错**（候选带 `✦` 标记）+ 上屏后**光标旁灰字整句续写**（按 `Tab` 一键采纳）。
-- **双档模型内置一键对比（右键托盘菜单切换）**：
-  - **轻量极速档**：`LFM2-350M-Q4_0.gguf`（~209 MB）
-  - **主力聪明档**：`Qwen3-0.6B-Q4_K_M.gguf`（~378 MB）
-  - **关闭 AI**：纯快轨 <2ms 极简模式
-- **算力兼容与省内存**：
-  - 支持 **自动 Vulkan 显卡优先（核显/独显通吃，启动失败自动回退 CPU）** 与 **纯 CPU 模式** 一键切换。
-  - 闲置 3 分钟 / 5 分钟自动卸载推理进程，释放内存归零。
+轻语把三样东西装到一起：官方的 [小狼毫](https://github.com/rime/weasel) / [鼠须管](https://github.com/rime/squirrel)，词库优秀的 [雾凇拼音](https://github.com/iDvel/rime-ice)，以及一个跑在你电脑上的小型 AI。打字的手感和速度来自前两者；AI 只在旁边提建议，**从不抢第 1 候选，从不让你等**。
 
-## v0.2.0 新特性
-- **离线语音输入（SenseVoiceSmall int8）**：`waveIn` 直接采集 16kHz/16bit 单声道（零外部音频 DLL），`sherpa-onnx-offline.exe` 本地识别，静音约 1.5s 自动结束；识别结果经 `SendInput` 注入当前输入框并回写 IME 上文。
-- **真实上文语境 + 更强 AI 预测**：TSF 实时读取光标前约 80 字上文，快轨支持尾部不完整音节前缀匹配（如 `yucexuanz` → `预测选择`），AI 重排与 `Tab` 灰字续写都基于真实上下文。
-- **悬浮触控条（进输入框显示）**：`WS_EX_NOACTIVATE` 不抢焦点，`⌨ 键盘` / `🎤 语音` 两键 + 拖动把手；托盘菜单可关闭（`悬浮触控按钮`，默认开启）。
-- **屏幕键盘增强**：可任意拖动 + 八方向自由缩放（边框/四角约 8px，不抢焦点），可跟随焦点自动显隐（托盘菜单 `屏幕键盘仅在输入框显示`，默认开启），新增 `🎤 语音` 键。
-- **全局快捷键**：
-  - `Ctrl+Alt+V`：开关离线语音输入
-  - `Ctrl+Alt+K`：开关屏幕键盘
+- **✦ 同音词建议**：刚写完「股票行情需要」，再打 `shishi`，「实时」会标上 ✦。
+- **✦ 续写**：按 `Ctrl+/`，从接下来可能要写的内容里选一条。
+- **离线语音**：按 `Ctrl+Alt+V` 说话，说完自动上屏。
+- **随时可以没有 AI**：后台没开、没下模型，它就是一个配置好的雾凇拼音。
 
-### 语音模型目录（`asr/`）
-- 完整包 `QingyuIME-win-x64-full.zip` 已内置 `asr/sherpa-onnx-offline.exe`、`asr/sherpa-onnx-c-api.dll`、`asr/model.int8.onnx`、`asr/tokens.txt`（模型约 230MB）。
-- 轻量包 `QingyuIME-win-x64-lite.zip` 不含模型，向 `asr/` 放入 `model.int8.onnx` 与 `tokens.txt` 即可启用离线语音。
+## 安装
 
-## 快速上手
-1. 在 [Releases](../../releases) 下载 `QingyuIME-win-x64-full.zip`（内置引擎 + 词库 + 双档模型，解压即用）。
-2. 双击 **`install.bat`**（自动请求管理员权限配置 UWP 沙盒只读权限并 `regsvr32` 注册 TSF，随后启动托盘后台）。
-3. 按 `Win + Space` 切换到 **「轻语 AI 输入法 (QingyuIME)」** 即可开始全拼输入。
-   - `Space` / `1-5`：选词上屏
-   - `Enter`：英文/原串上屏
-   - `-` / `=` 或 `,` / `.`：翻页
-   - 单击 `Shift`：中/英切换
-   - `Tab`：出现 `Tab ⇢ 续写内容` 灰字提示时一键采纳
-4. 右键右下角托盘图标可实时切换模型档位、Vulkan/CPU 算力与闲置卸载时间。
-5. 想直接对比两个模型速度与续写效果？双击 **`run-playground.bat`** 即可在控制台交互实测。
-6. 卸载：双击 **`uninstall.bat`**。
+从 [Releases](../../releases) 下载对应的包并解压。`lite` 在安装时联网下载 AI 模型（约 400 MB）；`full` 已内置 AI 与语音模型。小狼毫 / 鼠须管本体由安装脚本从官方仓库下载并校验。
+
+### Windows 10 / 11（x64）
+
+双击 **`install.bat`**，在管理员授权窗口点「是」，完成后按 `Win+空格` 切换到「小狼毫」。
+
+需要参数时用 PowerShell：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -WithVoice   # 同时下载语音模型
+powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -NoModels    # 不要 AI 模型
+```
+
+装过轻语 v0.2 的话，脚本会先注销旧组件。
+
+### macOS（Apple 芯片）
+
+```bash
+cd ~/Downloads/QingyuIME-*-macos-arm64-lite
+bash install-macos.sh                # 加 --with-voice 下载语音模型，--no-models 不要 AI 模型
+```
+
+首次安装鼠须管后请注销并重新登录，再到「系统设置 → 键盘 → 输入法」添加「鼠须管」。
+
+语音首次使用时要允许麦克风。若想直接上屏，还需在「隐私与安全性 → 辅助功能」中允许 `qingyu-daemon`；不允许的话，识别结果会放进剪贴板。
+
+## 快捷键
+
+| 按键 | 作用 |
+| --- | --- |
+| `Shift` | 切换中英文；打到一半时，已输入的字母直接上屏并切到英文 |
+| `-` / `=` | 上一页 / 下一页 |
+| `，` `。` | 永远是标点，不翻页 |
+| `Ctrl+.` | 切换中英文标点 |
+| `Ctrl+/` | 打字时：立即取 AI 建议；空闲时：续写。也可以输入 `vxx` 续写 |
+| `Ctrl+Alt+V` | 开始 / 结束语音（macOS 为 `Ctrl+Option+V`，需正在使用鼠须管） |
+| `Ctrl+Alt+K` | 屏幕键盘（仅 Windows） |
+| `F4` | 方案菜单：Emoji、简繁、全半角等 |
+
+终端、VS Code、JetBrains 等开发工具默认英文，按一下 `Shift` 即可输入中文。
+
+## 设置
+
+**外观与按键**：编辑 Rime 用户目录（Windows `%APPDATA%\Rime`，macOS `~/Library/Rime`）里的 `*.custom.yaml`，然后「重新部署」。升级会保留你的修改。AI 相关开关在 `rime_ice.custom.yaml` 的 `qingyu_ai` 一节。
+
+**模型与算力**：Windows 右键托盘图标。macOS 没有托盘，用命令切换：
+
+```bash
+curl http://127.0.0.1:18766/v1/status
+curl http://127.0.0.1:18766/v1/config -d '{"tier":"off"}'               # smart / light / off
+curl http://127.0.0.1:18766/v1/config -d '{"device":"cpu"}'             # auto / cpu
+curl http://127.0.0.1:18766/v1/config -d '{"idle_unload_secs":0}'       # 0 = 常驻
+```
+
+默认模型是 Qwen3-0.6B。`light` 对应的 [LFM2-350M](https://huggingface.co/LiquidAI/LFM2-350M-GGUF) 不随包提供，下载 `LFM2-350M-Q4_0.gguf` 放进下面的 `models/` 即可；也可以放其他 `.gguf`。
+
+程序与模型位置：Windows `%LOCALAPPDATA%\Qingyu`，macOS `~/Library/Application Support/Qingyu`。
+
+## 卸载
+
+Windows 双击 `uninstall.bat`；macOS 运行 `bash uninstall-macos.sh`。会恢复安装前的 Rime 配置，保留你的词频和小狼毫 / 鼠须管本体。连模型一起删：`-Purge` / `--purge`。
+
+## 从源码构建
+
+需要 Rust 1.89+ 和 Python 3.9+。
+
+```bash
+cargo test --workspace
+cargo build --release
+python3 scripts/fetch_rime_ice.py --out dist/rime            # 锁定版本的雾凇拼音 + 轻语配置
+bash scripts/install-macos.sh                                # 或 scripts\install-windows.ps1
+
+python3 scripts/package.py --platform macos-arm64            # 打包；加 --full 内置模型
+tests/rime/setup.sh && python3 tests/rime/test_rime.py       # 在官方 librime 里真实敲键（macOS）
+python3 tests/test_scripts.py                                # 安装与卸载脚本
+```
+
+| 目录 | 内容 |
+| --- | --- |
+| `rime/` | 双端共用的 Rime 配置与 Lua |
+| `crates/qingyu-core` | 模型调用、缓存、协议、语音结果解析 |
+| `crates/qingyu-daemon` | 后台程序：邮箱、HTTP、进程管理、语音、Windows 托盘 |
+| `scripts/` | 安装、卸载、打包 |
+
+设计取舍与通信协议见 [docs/ARCHITECTURE_RIME.md](docs/ARCHITECTURE_RIME.md)。
+
+## 许可
+
+发布包内含第三方组件，各自遵循原许可：雾凇拼音（GPL-3.0，见 `rime/LICENSE.rime-ice`）、llama.cpp（MIT）、sherpa-onnx（Apache-2.0）。小狼毫与鼠须管（GPL-3.0）由安装脚本从官方下载，不在包内。

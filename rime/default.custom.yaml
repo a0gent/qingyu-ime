@@ -1,0 +1,27 @@
+# 轻语输入法 · 全局配置（Windows 小狼毫 / macOS 鼠须管 100% 共用）
+# 底座：雾凇拼音 default.yaml；这里只写与它不同的地方。
+# 想改什么直接改本文件：升级时若检测到你改过，会保留你的版本，新版另存为 *.qingyu-new。
+patch:
+  # 只启用全拼，部署更快。用双拼的话取消对应注释即可（词库共用）。
+  schema_list:
+    - schema: rime_ice
+    # - schema: double_pinyin_flypy   # 小鹤双拼
+    # - schema: double_pinyin         # 自然码
+    # - schema: double_pinyin_mspy    # 微软双拼
+    # - schema: double_pinyin_sogou   # 搜狗双拼
+
+  menu/page_size: 6
+
+  # 单按 Shift 切中英；打到一半按 Shift：已输入的字母直接上屏并切到英文。
+  ascii_composer/good_old_caps_lock: true
+  ascii_composer/switch_key/Shift_L: commit_code
+  ascii_composer/switch_key/Shift_R: commit_code
+  ascii_composer/switch_key/Caps_Lock: commit_code
+  ascii_composer/switch_key/Control_L: noop
+  ascii_composer/switch_key/Control_R: noop
+
+  # 逗号 / 句号永远是标点（雾凇默认即如此，未绑定翻页）；- / = 翻页也由雾凇默认提供。
+  key_binder/bindings/+:
+    - { when: always, accept: Control+period, toggle: ascii_punct }   # Ctrl+. 切中英标点
+    - { when: has_menu, accept: Page_Up, send: Page_Up }
+    - { when: has_menu, accept: Page_Down, send: Page_Down }
