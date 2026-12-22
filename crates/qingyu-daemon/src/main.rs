@@ -101,6 +101,10 @@ fn report(done: &str, user: &Path, result: std::io::Result<deploy::Report>) -> E
 fn run(show_osk: bool, open_settings: bool) -> ExitCode {
     let home = paths::home_dir();
     let run_dir = home.join("run");
+    let port = std::env::var("QINGYU_HTTP_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(http::DEFAULT_PORT);
     if let Err(e) = std::fs::create_dir_all(&home).and_then(|()| paths::private_dir(&run_dir)) {
         eprintln!("无法创建 {}: {e}", home.display());
         return ExitCode::FAILURE;
@@ -112,7 +116,7 @@ fn run(show_osk: bool, open_settings: bool) -> ExitCode {
                 ui::tray::ask_running_instance_to_show_osk();
             }
             if open_settings {
-                ui::tray::ask_running_instance_to_open_settings();
+                ui::tray::ask_running_instance_to_open_settings(port);
             }
         }
         eprintln!("qingyu-daemon 已在运行");
@@ -134,10 +138,6 @@ fn run(show_osk: bool, open_settings: bool) -> ExitCode {
     };
 
     // HTTP 只是辅助入口：端口被占用时记日志继续跑，不影响打字。
-    let port = std::env::var("QINGYU_HTTP_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(http::DEFAULT_PORT);
     match TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => {
             let service = service.clone();

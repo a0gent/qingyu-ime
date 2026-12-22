@@ -57,20 +57,22 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 pub fn ask_running_instance_to_show_osk() {
-    unsafe {
-        let hwnd = FindWindowW(wide(CLASS).as_ptr(), null());
-        if !hwnd.is_null() {
-            PostMessageW(hwnd, WM_SHOW_OSK, 0, 0);
-        }
+    if !post_to_running_instance(WM_SHOW_OSK) {
+        eprintln!("无法通知轻语后台打开屏幕键盘");
     }
 }
 
-pub fn ask_running_instance_to_open_settings() {
+pub fn ask_running_instance_to_open_settings(port: u16) {
+    if !post_to_running_instance(WM_OPEN_SETTINGS) {
+        // 以管理员身份安装后，普通开始菜单快捷方式无法向提权后台发消息。
+        open_settings_on_port(port, "");
+    }
+}
+
+fn post_to_running_instance(message: u32) -> bool {
     unsafe {
         let hwnd = FindWindowW(wide(CLASS).as_ptr(), null());
-        if !hwnd.is_null() {
-            PostMessageW(hwnd, WM_OPEN_SETTINGS, 0, 0);
-        }
+        !hwnd.is_null() && PostMessageW(hwnd, message, 0, 0) != 0
     }
 }
 
@@ -144,7 +146,10 @@ fn find_browser() -> Option<&'static str> {
 }
 
 pub fn open_settings(fragment: &str) {
-    let port = HTTP_PORT.load(Ordering::Relaxed);
+    open_settings_on_port(HTTP_PORT.load(Ordering::Relaxed), fragment);
+}
+
+fn open_settings_on_port(port: u16, fragment: &str) {
     let url = if fragment.is_empty() {
         format!("http://127.0.0.1:{port}/settings")
     } else {

@@ -52,6 +52,7 @@ class FakeDaemon:
 
     def loop(self):
         last = {}
+        pending = {}
         while not self.stop.is_set():
             self.beat()
             for slot in ("rerank", "predict", "voice"):
@@ -70,13 +71,18 @@ class FakeDaemon:
                 self.seen.append((slot, req))
                 if not self.answer or slot == "voice":
                     continue
-                time.sleep(self.delay)
                 fn = self.rerank if slot == "rerank" else self.predict
                 texts = fn(dict(req), [v for k, v in req if k == "cand"]) if fn else []
                 body = "".join(f"text\t{esc(t)}\n" for t in texts)
+                pending[slot] = (time.monotonic() + self.delay, f"QY1\t{seq}\n{body}END\t{seq}\n")
+            # 和真后台一样，各槽位独立应答，旧请求不会占用最新请求的等待预算。
+            for slot, (due, reply) in list(pending.items()):
+                if time.monotonic() < due:
+                    continue
                 tmp = self.ipc / f"{slot}.tmp"
-                tmp.write_text(f"QY1\t{seq}\n{body}END\t{seq}\n")
+                tmp.write_text(reply)
                 tmp.replace(self.ipc / f"{slot}.res")
+                del pending[slot]
             time.sleep(0.002)
 
     def close(self):
