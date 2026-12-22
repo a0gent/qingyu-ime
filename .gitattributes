@@ -1,1 +1,5 @@
-scripts/install.bat text eol=crlf
+*.sh text eol=lf
+*.lua text eol=lf
+*.yaml text eol=lf
+scripts/*.bat text eol=crlf
+scripts/*.ps1 text eol=crlf

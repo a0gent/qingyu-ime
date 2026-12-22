@@ -1,0 +1,25 @@
+# 轻语输入法 · 雾凇全拼方案扩展（双端共用）
+# 三个组件都在 lua/qingyu_ai.lua。后台没运行时它们直接放行，等同于原版雾凇拼音。
+patch:
+  engine/processors/@before 0: lua_processor@*qingyu_ai*processor
+  engine/translators/+:
+    - lua_translator@*qingyu_ai*translator
+  engine/filters/+:
+    - lua_filter@*qingyu_ai*filter
+
+  # Emoji 默认关（否则会占掉第 2 候选），F4 菜单可开，开关状态会被记住。
+  switches/@3/reset: 
+
+  recognizer/patterns/qingyu_ai: "^vxx$"   # 必须与 qingyu_ai/trigger 一致
+
+  qingyu_ai:
+    enabled: true
+    rerank: true              # 用 ✦ 标出 AI 认为更贴合上文的候选（不改变第 1 候选）
+    predict: true             # 续写候选
+    mark: "✦"
+    trigger: vxx              # 直接输入 vxx 也能唤出续写
+    hotkey: "Control+slash"   # 输入中：立即取 AI 建议；空闲时：唤出续写
+    voice_hotkey: "Control+Alt+v"
+    wait_ms: 0                # 每次按键最多等 AI 多久。0 = 绝不等待；上限 40
+    hotkey_wait_ms: 150       # 仅主动按热键时允许的短暂等待；上限 300
+    context_chars: 80         # 参考的上文长度，只在本机使用
